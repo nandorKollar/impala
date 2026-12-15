@@ -498,6 +498,30 @@ message KillQueryResponsePB {
   repeated StatusPB statuses = 1;
 }
 
+// Sent to a query's coordinator to obtain the current storage credentials of an Iceberg
+// table whose vended credentials are about to expire. All nodes route refreshes through
+// the coordinator (a loopback on the coordinator itself), which owns the frontend and
+// the REST catalog connection. See QueryCredentials.
+message FetchCredentialsRequestPB {
+  // Identifies the query on the coordinator so it can validate that the caller is a
+  // participant of a live query that reads the table before vending a credential.
+  optional UniqueIdPB query_id = 1;
+
+  // Database/namespace and name of the Iceberg table that owns the credential.
+  optional string table_db = 2;
+  optional string table_name = 3;
+}
+
+message FetchCredentialsResponsePB {
+  // Success or failure of the operation.
+  optional StatusPB status = 1;
+
+  // Index of the RPC sidecar carrying the Thrift-serialized TFetchCredentialsResponse
+  // (from Frontend.thrift) with all credentials of the table. Absent when the catalog
+  // vended none (e.g. vending disabled).
+  optional int32 thrift_credential_sidecar_idx = 2;
+}
+
 service ControlService {
   // Override the default authorization method.
   option (kudu.rpc.default_authz_method) = "Authorize";
@@ -522,4 +546,8 @@ service ControlService {
 
   // Called by an impalad to ask another impalad to kill a query.
   rpc KillQuery(KillQueryRequestPB) returns (KillQueryResponsePB);
+
+  // Called by a backend to obtain the current storage credentials of an Iceberg table
+  // from the coordinator when its vended credentials are about to expire.
+  rpc FetchCredentials(FetchCredentialsRequestPB) returns (FetchCredentialsResponsePB);
 }

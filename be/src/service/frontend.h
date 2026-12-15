@@ -210,6 +210,16 @@ class Frontend {
   Status GetHadoopGroups(const TGetHadoopGroupsRequest& request,
       TGetHadoopGroupsResponse* response);
 
+  /// Returns the current storage credentials of the Iceberg REST catalog table
+  /// 'table_db'.'table_name' in '*response' (possibly none), loaded from the catalog.
+  /// Called by the coordinator's ControlService::FetchCredentials handler, which
+  /// forwards them to the requesting backend.
+  /// 'refresh_endpoint' is the endpoint the table's catalog vended when the query was
+  /// planned, or null; without it, the credentials cannot be refreshed.
+  Status FetchCredentials(const std::string& table_db, const std::string& table_name,
+      const TCredentialRefreshEndpoint* refresh_endpoint,
+      TFetchCredentialsResponse* response);
+
   /// Loads a single file or set of files into a table or partition. Saves the RPC
   /// response in the TLoadDataResp output parameter. Returns OK if the operation
   /// completed successfully.
@@ -296,6 +306,7 @@ class Frontend {
   jmethodID get_hadoop_config_id_;  // JniFrontend.getHadoopConfig(byte[])
   jmethodID get_hadoop_configs_id_;  // JniFrontend.getAllHadoopConfigs()
   jmethodID get_hadoop_groups_id_;  // JniFrontend.getHadoopGroups()
+  jmethodID fetch_credentials_id_; // JniFrontend.fetchCredentials(byte[])
   jmethodID check_config_id_; // JniFrontend.checkConfiguration()
   jmethodID update_catalog_cache_id_; // JniFrontend.updateCatalogCache(byte[][])
   jmethodID finalize_iceberg_dml_id_; // JniFrontend.finalizeIcebergDml(byte[])

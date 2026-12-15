@@ -157,6 +157,7 @@ import org.apache.impala.catalog.iceberg.IcebergMetadataTable;
 import org.apache.impala.catalog.paimon.FePaimonTable;
 import org.apache.impala.catalog.paimon.FeShowFileStmtSupport;
 import org.apache.impala.common.AnalysisException;
+import org.apache.impala.common.Credential;
 import org.apache.impala.common.UnsupportedFeatureException;
 import org.apache.impala.common.UserCancelledException;
 import org.apache.impala.common.FileSystemUtil;
@@ -196,6 +197,7 @@ import org.apache.impala.thrift.TConvertTableRequest;
 import org.apache.impala.thrift.TCopyTestCaseReq;
 import org.apache.impala.thrift.TCounter;
 import org.apache.impala.thrift.TCreateDropRoleParams;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.TDatabase;
 import org.apache.impala.thrift.TDdlExecRequest;
 import org.apache.impala.thrift.TDdlExecResponse;
@@ -207,6 +209,8 @@ import org.apache.impala.thrift.TDescribeResult;
 import org.apache.impala.thrift.TErrorCode;
 import org.apache.impala.thrift.TDescribeTableParams;
 import org.apache.impala.thrift.TExecRequest;
+import org.apache.impala.thrift.TFetchCredentialsRequest;
+import org.apache.impala.thrift.TFetchCredentialsResponse;
 import org.apache.impala.thrift.TExecutorGroupSet;
 import org.apache.impala.thrift.TExplainResult;
 import org.apache.impala.thrift.TFinalizeParams;
@@ -690,6 +694,43 @@ public class Frontend {
         Collections.singletonList(new TColumn("summary", Type.STRING.toThrift()))));
     result.setStmt_type(TStmtType.NO_OP);
     result.setNoop_result(summary);
+  }
+
+  /**
+   * Adds the credential refresh endpoints of 'tables' to 'result', so that the
+   * coordinator refreshes the credentials of the query's tables through the endpoints
+   * their catalogs vended when the query was planned.
+   */
+  @VisibleForTesting
+  static void addCredentialRefreshEndpoints(Collection<FeTable> tables,
+      TExecRequest result) {
+    for (FeTable table : tables) {
+      if (!(table instanceof FeIcebergTable)) continue;
+      TCredentialRefreshEndpoint endpoint =
+          ((FeIcebergTable) table).getCredentialRefreshEndpoint();
+      if (endpoint != null) result.addToCredential_refresh_endpoints(endpoint);
+    }
+  }
+
+  /**
+   * Returns the current storage credentials of an Iceberg REST catalog table. Called
+   * over JNI by the coordinator for a backend whose vended credentials of the table
+   * are about to expire. The list is empty when the catalog vends none. Failures
+   * propagate so the backend sees the cause.
+   */
+  public TFetchCredentialsResponse fetchCredentials(TFetchCredentialsRequest request)
+      throws ImpalaException {
+    TFetchCredentialsResponse response = new TFetchCredentialsResponse();
+    String db = request.getTable_db();
+    String tbl = request.getTable_name();
+    List<Credential> creds = getCatalog().fetchCredentials(db, tbl,
+        request.isSetRefresh_endpoint() ? request.getRefresh_endpoint() : null);
+    // Like the credentials of the plan, only the ones with a Hadoop translation.
+    for (Credential cred : creds) {
+      if (!cred.toHadoopConfig().isEmpty()) response.addToCredentials(cred.toThrift());
+    }
+    LOG.debug("Fetched {} credential(s) for table {}.{}.", creds.size(), db, tbl);
+    return response;
   }
 
   /**
@@ -3186,6 +3227,7 @@ public class Frontend {
     for (TableName table : stmtTableCache.tables.keySet()) {
       result.addToTables(table.toThrift());
     }
+    addCredentialRefreshEndpoints(stmtTableCache.tables.values(), result);
     for (String column : analysisResult.getAnalyzer().selectColumns()) {
       result.addToSelect_columns(column);
     }

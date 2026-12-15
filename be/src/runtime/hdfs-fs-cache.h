@@ -59,6 +59,12 @@ class QueryState;
 /// cache holds for such a connection are closed right before it is disconnected; that
 /// cache keys the handles by connection, so a handle opened with one credential is never
 /// handed to a query that reads the file with another one (or with none).
+///
+/// An S3 session credential that expires is the exception: its connection is built
+/// with an S3A credentials provider that refreshes the credential through the query's
+/// coordinator shortly before it expires, so a long scan or write keeps working past
+/// the first credential's expiry. That provider is bound to the query, so is the
+/// connection: it is keyed by the query too and dropped once the query released it.
 class HdfsFsCache {
  public:
   using HdfsFsMap = boost::unordered_map<std::string, hdfsFS>;
@@ -76,8 +82,9 @@ class HdfsFsCache {
   /// Credential resolution order:
   ///   1. If 'qs' is non-null and the query has vended credentials, the entry whose
   ///      storage prefix best matches 'path'. The connection is configured with that
-  ///      entry's Hadoop config (key material and credential provider). Fails if that
-  ///      credential has expired and could not be refreshed (see QueryCredentials).
+  ///      entry's Hadoop config (key material and credential provider). An expiring
+  ///      S3 session credential gets a provider that refreshes it (see the class
+  ///      comment).
   ///   2. Otherwise the process-global S3 credential from S3ConnCredentials::Get().
   ///   3. Otherwise libhdfs uses the core-site.xml defaults.
   ///
@@ -121,6 +128,10 @@ class HdfsFsCache {
     std::string prefix;
     /// Expiry of the credential the connection was built with (epoch ms); 0 = never.
     uint64_t expiry_ms = 0;
+    /// True when the connection refreshes its credential through the coordinator of
+    /// its query (see AddRefreshingProvider() in the .cc). Only that query uses it, so
+    /// it is dropped once the query released it; 'expiry_ms' does not apply to it.
+    bool query_bound = false;
     /// UnixMillis() of the last time a query obtained the connection from the cache.
     int64_t last_used_ms = 0;
     /// Queries that obtained the connection and have not been released yet.

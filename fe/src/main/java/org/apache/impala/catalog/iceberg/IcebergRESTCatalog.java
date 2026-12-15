@@ -17,31 +17,63 @@
 
 package org.apache.impala.catalog.iceberg;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.rest.ErrorHandlers;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTClient;
+import org.apache.iceberg.rest.RESTUtil;
+import org.apache.iceberg.rest.auth.AuthManager;
+import org.apache.iceberg.rest.auth.AuthManagers;
+import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
 import org.apache.impala.catalog.FeIcebergTable;
 import org.apache.impala.catalog.IcebergTableLoadingException;
 import org.apache.impala.catalog.TableLoadingException;
+import org.apache.impala.common.Credential;
 import org.apache.impala.util.IcebergUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Implementation of IcebergCatalog for tables stored in a REST catalog.
  */
 public class IcebergRESTCatalog implements IcebergCatalog {
+  private static final Logger LOG = LoggerFactory.getLogger(IcebergRESTCatalog.class);
+
+  // Keys of the endpoint to refresh vended credentials, per storage type: those of
+  // Iceberg's AwsClientProperties, GCPProperties and AzureProperties, whose modules are
+  // not dependencies of Impala. The endpoint is the REST spec's loadCredentials endpoint
+  // for the table. The '-enabled' flags that go with them are not consulted: a vended
+  // endpoint is used, and without one credentials are not refreshed.
+  private static final List<String> REFRESH_ENDPOINT_KEYS = ImmutableList.of(
+      "client.refresh-credentials-endpoint",
+      "gcs.oauth2.refresh-credentials-endpoint",
+      "adls.refresh-credentials-endpoint");
+
   private final String name_;
   private final String REST_URI;
 
   private final RESTCatalog restCatalog_;
+
+  // Client for the refresh endpoints, authenticated with a catalog session like the
+  // credentials providers of Iceberg's FileIOs. Created on first use.
+  private RESTClient credentialsClient_;
 
   // Whether credential vending is enabled in the catalog configuration. Some REST
   // catalogs (e.g. Lakekeeper) return storage credentials even when the client does not
@@ -129,6 +161,85 @@ public class IcebergRESTCatalog implements IcebergCatalog {
     // 'tableLocation' and 'properties' are part of the IcebergCatalog interface but are
     // not meaningful for a REST catalog, which resolves everything from 'tableId'.
     return restCatalog_.loadTable(tableId);
+  }
+
+  /**
+   * Returns the URL of the endpoint the catalog vended with 'table', as just loaded, for
+   * refreshing its credentials, or null if there is none or credential vending is
+   * disabled. Callers keep it with what they loaded the table
+   * for, e.g. a query (TExecRequest.credential_refresh_endpoints), and pass it to
+   * loadCredentials().
+   */
+  public String refreshEndpoint(Table table) {
+    if (!vendedCredentialsEnabled_) return null;
+    try {
+      return refreshEndpoint(table.io().properties(), Credential.extract(table.io()));
+    } catch (UnsupportedOperationException e) {
+      // The FileIO does not expose its properties.
+      return null;
+    }
+  }
+
+  /**
+   * Returns the URL of the endpoint the catalog vended for refreshing a table's
+   * credentials, or null if there is none. It is looked up
+   * in the table's FileIO properties (the table config of the LoadTableResponse, e.g.
+   * Polaris), then in the config of its storage credentials (e.g. Lakekeeper,
+   * Gravitino), and resolved against the catalog URI like Iceberg's FileIOs do.
+   */
+  @VisibleForTesting
+  static String refreshEndpoint(Map<String, String> ioProperties,
+      List<Credential> credentials) {
+    String endpoint = refreshEndpoint(ioProperties);
+    for (Credential credential : credentials) {
+      if (endpoint != null) break;
+      endpoint = refreshEndpoint(credential.getConfig());
+    }
+    if (endpoint == null) return null;
+    return RESTUtil.resolveEndpoint(ioProperties.get(CatalogProperties.URI), endpoint);
+  }
+
+  private static String refreshEndpoint(Map<String, String> config) {
+    for (String key : REFRESH_ENDPOINT_KEYS) {
+      String endpoint = config.get(key);
+      if (!Strings.isNullOrEmpty(endpoint)) return endpoint;
+    }
+    return null;
+  }
+
+  private synchronized RESTClient credentialsClient() {
+    if (credentialsClient_ == null) {
+      Map<String, String> properties = restCatalog_.properties();
+      RESTClient client = HTTPClient.builder(properties)
+          .uri(properties.get(CatalogProperties.URI))
+          .withHeaders(RESTUtil.configHeaders(properties))
+          .build();
+      AuthManager authManager =
+          AuthManagers.loadAuthManager("impala-credentials-refresh", properties);
+      credentialsClient_ =
+          client.withAuthSession(authManager.catalogSession(client, properties));
+    }
+    return credentialsClient_;
+  }
+
+  /**
+   * Returns the current storage credentials of table 'tableId' from the catalog, by
+   * calling 'endpoint', the refresh endpoint the catalog vended with the table (the REST
+   * spec's loadCredentials endpoint, see refreshEndpoint(Table)). Like Iceberg's own
+   * credential providers, Impala does not refresh credentials without such an endpoint,
+   * and does not fall back to reloading the table. Failures propagate.
+   */
+  public List<Credential> loadCredentials(TableIdentifier tableId, String endpoint) {
+    Preconditions.checkNotNull(endpoint);
+    LoadCredentialsResponse response = credentialsClient().get(endpoint,
+        ImmutableMap.of(), LoadCredentialsResponse.class, ImmutableMap.of(),
+        ErrorHandlers.tableErrorHandler());
+    List<Credential> credentials = new ArrayList<>();
+    for (org.apache.iceberg.rest.credentials.Credential c : response.credentials()) {
+      credentials.add(new Credential(c.prefix(), c.config()));
+    }
+    LOG.info("Loaded the credentials of {} through {}.", tableId, endpoint);
+    return credentials;
   }
 
   @Override

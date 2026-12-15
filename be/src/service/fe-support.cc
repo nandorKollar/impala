@@ -44,6 +44,7 @@
 #include "runtime/hdfs-fs-cache.h"
 #include "runtime/lib-cache.h"
 #include "runtime/mem-pool.h"
+#include "runtime/query-credentials.h"
 #include "runtime/raw-value.h"
 #include "runtime/runtime-state.h"
 #include "scheduling/cluster-membership-mgr.h"
@@ -447,6 +448,31 @@ Java_org_apache_impala_service_FeSupport_NativeCacheJar(
   jbyteArray result_bytes = NULL;
   THROW_IF_ERROR_RET(SerializeThriftMsg(env, &result, &result_bytes), env,
                      JniUtil::internal_exc_class(), result_bytes);
+  return result_bytes;
+}
+
+// Called by the S3A credentials provider of a connection built for a vended credential
+// (VendedS3CredentialsProvider) when the credential is due for a refresh. Takes a
+// TFetchVendedCredentialsParams and returns a TFetchVendedCredentialsResult. Blocks for
+// the round trip to the query's coordinator.
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_org_apache_impala_service_FeSupport_NativeFetchVendedCredentials(
+    JNIEnv* env, jclass fe_support_class, jbyteArray thrift_struct) {
+  TFetchVendedCredentialsParams params;
+  THROW_IF_ERROR_RET(DeserializeThriftMsg(env, thrift_struct, &params), env,
+      JniUtil::internal_exc_class(), nullptr);
+
+  TFetchVendedCredentialsResult result;
+  vector<TCredential> credentials;
+  Status status = QueryCredentials::FetchFromCoordinator(
+      params.query_id, params.table_db, params.table_name, &credentials);
+  StatusToThrift(status, &result.status);
+  if (status.ok()) result.__set_credentials(credentials);
+
+  jbyteArray result_bytes = nullptr;
+  THROW_IF_ERROR_RET(SerializeThriftMsg(env, &result, &result_bytes), env,
+      JniUtil::internal_exc_class(), result_bytes);
   return result_bytes;
 }
 
@@ -884,6 +910,10 @@ static JNINativeMethod native_methods[] = {
   {
       const_cast<char*>("NativeCacheJar"), const_cast<char*>("([B)[B"),
       (void*)::Java_org_apache_impala_service_FeSupport_NativeCacheJar
+  },
+  {
+      const_cast<char*>("NativeFetchVendedCredentials"), const_cast<char*>("([B)[B"),
+      (void*)::Java_org_apache_impala_service_FeSupport_NativeFetchVendedCredentials
   },
   {
       const_cast<char*>("NativeLookupSymbol"), const_cast<char*>("([B)[B"),

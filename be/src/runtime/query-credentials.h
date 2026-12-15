@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/status.h"
 
@@ -32,6 +33,8 @@ namespace impala {
 
 class HdfsTableDescriptor;
 class QueryState;
+class TCredential;
+class TUniqueId;
 
 /// A storage credential vended by an Iceberg REST catalog for one storage prefix.
 /// Built from a TCredential by CredentialEntryFromThrift() (descriptors.cc).
@@ -46,6 +49,10 @@ struct CredentialEntry {
   /// Absolute expiry (epoch ms); 0 = never expires. Carried through from the catalog;
   /// not consulted by the lookup.
   uint64_t expiry_ms = 0;
+  /// The table the credential was vended for. Set by RegisterVendedCredential(); the
+  /// connection's credentials provider refreshes the credential through it.
+  std::string table_db;
+  std::string table_name;
 };
 
 /// Entries are immutable once registered; lookups hand out shared ownership so a later
@@ -102,6 +109,15 @@ class QueryCredentials {
   /// Returns the entry whose prefix is the longest prefix of 'path' (on a path-component
   /// boundary), or nullptr.
   CredentialEntryPtr FindCredential(const std::string& path, QueryState* qs);
+
+  /// Fetches the current credentials of table ('table_db', 'table_name') from the
+  /// coordinator of query 'query_id', which asks the table's catalog through the refresh
+  /// endpoint it vended when the query was planned. Fails when the query is not running
+  /// on this backend anymore. 'credentials' is left empty when the coordinator has none,
+  /// e.g. when the catalog vended no refresh endpoint.
+  static Status FetchFromCoordinator(const TUniqueId& query_id,
+      const std::string& table_db, const std::string& table_name,
+      std::vector<TCredential>* credentials) WARN_UNUSED_RESULT;
 
   /// True when no credential has been registered. Lock-free fast path for the
   /// connection cache.

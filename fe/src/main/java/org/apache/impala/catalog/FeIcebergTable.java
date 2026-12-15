@@ -82,6 +82,7 @@ import org.apache.impala.fb.FbFileBlock;
 import org.apache.impala.service.BackendConfig;
 import org.apache.impala.thrift.TColumn;
 import org.apache.impala.thrift.TCompressionCodec;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.THdfsCompression;
 import org.apache.impala.thrift.THdfsFileDesc;
 import org.apache.impala.thrift.THdfsPartition;
@@ -118,6 +119,14 @@ public interface FeIcebergTable extends FeFsTable {
    * the catalog by this name.
    */
   default String getCatalogName() { return null; }
+
+  /**
+   * The endpoint the table's REST catalog vended with it for refreshing its vended
+   * credentials, or null if it vended none. The frontend hands it to the coordinator
+   * with each query that references the table, in
+   * TExecRequest.credential_refresh_endpoints.
+   */
+  default TCredentialRefreshEndpoint getCredentialRefreshEndpoint() { return null; }
 
   /**
    * Whether the metadata provider decides what this table supports, rather than the

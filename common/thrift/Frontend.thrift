@@ -725,6 +725,20 @@ struct TKillQueryReq {
 }
 
 // Result of call to createExecRequest()
+// The loadCredentials endpoint that an Iceberg REST catalog vended with a table when the
+// query was planned (e.g. 'client.refresh-credentials-endpoint'). The coordinator uses it
+// to refresh the table's credentials for the query's backends; it never leaves the
+// coordinator, which calls it with the catalog's own session.
+struct TCredentialRefreshEndpoint {
+  1: required string table_db
+  2: required string table_name
+  // URI of the REST catalog that vended the endpoint. Only that catalog may call it:
+  // another catalog would send its own session's credentials to it.
+  3: required string catalog_uri
+  // The endpoint's URL, resolved against the catalog URI.
+  4: required string endpoint
+}
+
 struct TExecRequest {
   1: required Types.TStmtType stmt_type = TStmtType.UNKNOWN
 
@@ -812,6 +826,11 @@ struct TExecRequest {
   // Result of statements which end up being NO_OP. Set iff stmt_type is NO_OP. E.g.,
   // "ALTER TABLE ... CONVERT TO ICEBERG" when the table is already an Iceberg table.
   27: optional list<string> noop_result
+
+  // The credential refresh endpoints of the tables in 'tables' whose REST catalog vended
+  // one, see TCredentialRefreshEndpoint. Kept for the lifetime of the query, so that a
+  // refresh uses the endpoint of the load the query was planned with.
+  28: optional list<TCredentialRefreshEndpoint> credential_refresh_endpoints
 }
 
 // Parameters to FeSupport.cacheJar().
@@ -1190,4 +1209,40 @@ struct TCivilTime {
   4: required i32 hour
   5: required i32 minute
   6: required i32 second
+}
+
+// Request for the current storage credentials of an Iceberg REST catalog table, sent by
+// the coordinator's ControlService on behalf of a backend whose credentials are due for
+// refresh (see QueryCredentials).
+struct TFetchCredentialsRequest {
+  // Database/namespace and name of the Iceberg table that owns the credential.
+  1: required string table_db
+  2: required string table_name
+  // The endpoint the table's catalog vended when the query was planned, taken by the
+  // coordinator from the query's TExecRequest. Without it, the credentials cannot be
+  // refreshed.
+  3: optional TCredentialRefreshEndpoint refresh_endpoint
+}
+
+// The current credentials of the table. Empty when the catalog vends none.
+struct TFetchCredentialsResponse {
+  1: optional list<CatalogObjects.TCredential> credentials
+}
+
+// Arguments of FeSupport.NativeFetchVendedCredentials(): the S3A credentials provider
+// of a connection built for a vended credential asks the backend for the table's
+// current credentials, which it gets from the query's coordinator.
+struct TFetchVendedCredentialsParams {
+  // The query the connection was built for.
+  1: required Types.TUniqueId query_id
+  // Database/namespace and name of the Iceberg table that owns the credential.
+  2: required string table_db
+  3: required string table_name
+}
+
+struct TFetchVendedCredentialsResult {
+  1: required Status.TStatus status
+  // All current credentials of the table. Empty when the coordinator could not refresh
+  // them, e.g. because the catalog vended no refresh endpoint.
+  2: optional list<CatalogObjects.TCredential> credentials
 }

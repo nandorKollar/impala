@@ -43,6 +43,7 @@ import org.apache.impala.catalog.local.LocalIcebergTable.TableParams;
 import org.apache.impala.common.Credential;
 import org.apache.impala.common.Pair;
 import org.apache.impala.thrift.TBriefTableMeta;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.TIcebergPartitionStats;
 import org.apache.impala.thrift.TNetworkAddress;
 import org.apache.impala.thrift.TPartialTableInfo;
@@ -118,6 +119,18 @@ public interface MetaProvider {
       throws NoSuchObjectException, MetaException, TException;
 
   Pair<Table, TableMetaRef> getTableIfPresent(String dbName, String tableName);
+
+  /**
+   * Returns the current storage credentials of the named table, for a backend whose
+   * vended credentials of the table have expired. 'refreshEndpoint' is the
+   * endpoint the table's catalog vended when the query was planned, or null; a provider
+   * only calls it if its own catalog vended it, and returns an empty list otherwise. Also
+   * returns an empty list when this provider does not vend credentials (the default).
+   */
+  default List<Credential> fetchCredentials(String dbName, String tableName,
+      TCredentialRefreshEndpoint refreshEndpoint) throws TException {
+    return Collections.emptyList();
+  }
 
   String loadNullPartitionKeyValue()
       throws MetaException, TException;
@@ -227,6 +240,12 @@ public interface MetaProvider {
     default List<Credential> getCredentials() {
       return Collections.emptyList();
     }
+
+    /**
+     * The endpoint the table's catalog vended with it for refreshing its credentials,
+     * or null if it vended none.
+     */
+    default TCredentialRefreshEndpoint getCredentialRefreshEndpoint() { return null; }
 
     /**
      * Whether this provider, rather than the HMS access type, decides what the table

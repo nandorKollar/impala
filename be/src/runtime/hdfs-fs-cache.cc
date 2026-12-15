@@ -62,13 +62,49 @@ string PropsIdentity(const map<string, string>* props) {
   return id;
 }
 
-// The cache key suffix for a connection built with 'cred': its prefix plus a digest of
-// its key material, so that a rotated credential for the same prefix maps to a new
+// The cache key suffix for a connection built for 'prefix' with 'props': the prefix plus
+// a digest of the props, so that a rotated credential for the same prefix maps to a new
 // connection while no secret is embedded in the key.
-string CredentialKey(const CredentialEntry& cred) {
-  const string material = PropsIdentity(&cred.config);
+string CredentialKey(const string& prefix, const map<string, string>& props) {
+  const string material = PropsIdentity(&props);
   const uint64_t digest = HashUtil::FastHash64(material.data(), material.size(), 0);
-  return cred.prefix + '\0' + std::to_string(digest);
+  return prefix + '\0' + std::to_string(digest);
+}
+
+// The S3A credentials provider the frontend sets for S3 session credentials, and the
+// provider that replaces it so the connection refreshes them (see AddRefreshingProvider).
+const string S3A_CREDENTIALS_PROVIDER_KEY = "fs.s3a.aws.credentials.provider";
+const string S3A_TEMPORARY_CREDENTIALS_PROVIDER =
+    "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+const string VENDED_CREDENTIALS_PROVIDER =
+    "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
+// Config keys read by VendedS3CredentialsProvider; keep them in sync with it.
+const string VENDED_CONF_PREFIX = "impala.vended-credentials.";
+
+// True when the connection for 'cred' should refresh the credential itself: it is an
+// S3 session credential that expires.
+bool UseRefreshingProvider(const CredentialEntry& cred) {
+  if (cred.expiry_ms == 0 || cred.table_db.empty()) return false;
+  auto it = cred.config.find(S3A_CREDENTIALS_PROVIDER_KEY);
+  return it != cred.config.end() && it->second == S3A_TEMPORARY_CREDENTIALS_PROVIDER;
+}
+
+// Returns the config of 'cred' with S3A's provider replaced by
+// VendedS3CredentialsProvider, plus what that provider needs to refresh the credential
+// through the coordinator of 'query_id'. The provider is created once per connection,
+// serves the vended key material and replaces it shortly before it expires, so a
+// connection outlives its first credential.
+map<string, string> AddRefreshingProvider(
+    const CredentialEntry& cred, const TUniqueId& query_id) {
+  map<string, string> props = cred.config;
+  props[S3A_CREDENTIALS_PROVIDER_KEY] = VENDED_CREDENTIALS_PROVIDER;
+  props[VENDED_CONF_PREFIX + "query-id-hi"] = std::to_string(query_id.hi);
+  props[VENDED_CONF_PREFIX + "query-id-lo"] = std::to_string(query_id.lo);
+  props[VENDED_CONF_PREFIX + "table-db"] = cred.table_db;
+  props[VENDED_CONF_PREFIX + "table-name"] = cred.table_name;
+  props[VENDED_CONF_PREFIX + "prefix"] = cred.prefix;
+  props[VENDED_CONF_PREFIX + "expires-at-ms"] = std::to_string(cred.expiry_ms);
+  return props;
 }
 
 // A vended connection that no query asked for in this long is closed (once no query
@@ -129,11 +165,18 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
   string credential_key;
   CredentialEntryPtr entry;
   const map<string, string>* cred_props = nullptr;
+  // Set for a connection that refreshes its credential, see AddRefreshingProvider(). Its
+  // provider asks the query's coordinator, so the query id is part of the config, and
+  // thus of the key, and only this query uses the connection.
+  map<string, string> refreshing_props;
+  bool query_bound = false;
   if (qs != nullptr && !qs->query_credentials()->empty()) {
     entry = qs->query_credentials()->FindCredential(path, qs);
     if (entry != nullptr) {
-      credential_key = CredentialKey(*entry);
-      cred_props = &entry->config;
+      query_bound = UseRefreshingProvider(*entry);
+      if (query_bound) refreshing_props = AddRefreshingProvider(*entry, qs->query_id());
+      cred_props = query_bound ? &refreshing_props : &entry->config;
+      credential_key = CredentialKey(entry->prefix, *cred_props);
     }
   }
   if (cred_props == nullptr) {
@@ -201,6 +244,7 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
           VendedConnection& conn = vended_conns_[cache_key];
           conn.prefix = entry->prefix;
           conn.expiry_ms = entry->expiry_ms;
+          conn.query_bound = query_bound;
           conn.last_used_ms = UnixMillis();
           conn.queries.insert(qs->query_id());
           // The cache only grows here, so sweeping on insert bounds it.
@@ -262,7 +306,8 @@ void HdfsFsCache::EvictStaleVendedConnectionsLocked(vector<hdfsFS>* to_disconnec
     const bool expired =
         conn.expiry_ms != 0 && static_cast<int64_t>(conn.expiry_ms) <= now_ms;
     const bool idle = conn.last_used_ms + IDLE_VENDED_CONN_TIMEOUT_MS <= now_ms;
-    if (!(expired || idle) || !conn.queries.empty()) {
+    // A query-bound connection is of no use once its query released it.
+    if (!(expired || idle || conn.query_bound) || !conn.queries.empty()) {
       ++it;
       continue;
     }
@@ -271,7 +316,8 @@ void HdfsFsCache::EvictStaleVendedConnectionsLocked(vector<hdfsFS>* to_disconnec
     if (fs_it != fs_map_.end()) {
       // The connection is a private instance (see Connect()), so closing it cannot
       // affect any other connection, and no query holds it anymore.
-      VLOG(1) << "Dropping hdfsFS of " << (expired ? "expired" : "idle")
+      VLOG(1) << "Dropping hdfsFS of "
+              << (conn.query_bound ? "released" : (expired ? "expired" : "idle"))
               << " vended credential for prefix '" << conn.prefix << "'";
       to_disconnect->push_back(fs_it->second);
       fs_map_.erase(fs_it);

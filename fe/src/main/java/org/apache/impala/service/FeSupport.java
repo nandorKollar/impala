@@ -31,6 +31,8 @@ import org.apache.impala.common.Pair;
 import org.apache.impala.thrift.TAddressesList;
 import org.apache.impala.thrift.TCacheJarParams;
 import org.apache.impala.thrift.TCacheJarResult;
+import org.apache.impala.thrift.TFetchVendedCredentialsParams;
+import org.apache.impala.thrift.TFetchVendedCredentialsResult;
 import org.apache.impala.thrift.TCatalogObject;
 import org.apache.impala.thrift.TCatalogObjectType;
 import org.apache.impala.thrift.TCatalogServiceRequestHeader;
@@ -92,6 +94,11 @@ public class FeSupport {
 
   // Returns a serialized TCacheJarResult
   public native static byte[] NativeCacheJar(byte[] thriftCacheJar);
+
+  // Fetches the current vended credentials of a table from a query's coordinator.
+  // 'thriftParams' is a serialized TFetchVendedCredentialsParams; returns a serialized
+  // TFetchVendedCredentialsResult.
+  public native static byte[] NativeFetchVendedCredentials(byte[] thriftParams);
 
   // Adds a topic item to the backend's pending metadata-topic update.
   // 'serializationBuffer' is a serialized TCatalogObject.
@@ -212,6 +219,37 @@ public class FeSupport {
       loadLibrary();
     }
     return NativeCacheJar(thriftParams);
+  }
+
+  private static byte[] FetchVendedCredentials(byte[] thriftParams) {
+    try {
+      return NativeFetchVendedCredentials(thriftParams);
+    } catch (UnsatisfiedLinkError e) {
+      loadLibrary();
+    }
+    return NativeFetchVendedCredentials(thriftParams);
+  }
+
+  /**
+   * Fetches the current vended credentials of the table in 'params' from the coordinator
+   * of the query in 'params'. Blocks for the round trip. The returned status tells
+   * whether the fetch succeeded.
+   */
+  public static TFetchVendedCredentialsResult FetchVendedCredentials(
+      TFetchVendedCredentialsParams params) throws InternalException {
+    Preconditions.checkNotNull(params);
+    try {
+      TSerializer serializer = new TSerializer(new TBinaryProtocol.Factory());
+      byte[] result = FetchVendedCredentials(serializer.serialize(params));
+      Preconditions.checkNotNull(result);
+      TDeserializer deserializer = new TDeserializer(new TBinaryProtocol.Factory());
+      TFetchVendedCredentialsResult thriftResult = new TFetchVendedCredentialsResult();
+      deserializer.deserialize(thriftResult, result);
+      return thriftResult;
+    } catch (TException e) {
+      throw new InternalException("Couldn't fetch the vended credentials of table "
+          + params.getTable_db() + "." + params.getTable_name(), e);
+    }
   }
 
   /**

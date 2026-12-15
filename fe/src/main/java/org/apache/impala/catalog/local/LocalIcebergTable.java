@@ -42,6 +42,7 @@ import org.apache.impala.catalog.local.MetaProvider.TableMetaRef;
 import org.apache.impala.common.Credential;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.thrift.TCompressionCodec;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.THdfsPartition;
 import org.apache.impala.thrift.THdfsTable;
 import org.apache.impala.thrift.TIcebergCatalog;
@@ -253,6 +254,11 @@ public class LocalIcebergTable extends LocalTable implements FeIcebergTable {
   @Override
   public String getCatalogName() {
     return ref_ == null ? null : ref_.getCatalogName();
+  }
+
+  @Override
+  public TCredentialRefreshEndpoint getCredentialRefreshEndpoint() {
+    return ref_ == null ? null : ref_.getCredentialRefreshEndpoint();
   }
 
   @Override

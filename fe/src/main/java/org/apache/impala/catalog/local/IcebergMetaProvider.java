@@ -79,6 +79,7 @@ import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.common.Pair;
 import org.apache.impala.compat.MetastoreShim;
 import org.apache.impala.thrift.TBriefTableMeta;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.TIcebergPartitionStats;
 import org.apache.impala.thrift.TIcebergTable;
 import org.apache.impala.thrift.TNetworkAddress;
@@ -235,11 +236,15 @@ public class IcebergMetaProvider implements MetaProvider {
       Namespace ns = Namespace.of(dbName);
       TableIdentifier tableId = TableIdentifier.of(ns, tableName);
       org.apache.iceberg.Table tbl = iceCatalog_.loadTable(tableId, null, null);
+      // The endpoint for refreshing the credentials, null if the catalog vends none or
+      // vending is disabled. It travels with the table to the queries planned with it.
+      String refreshEndpoint = iceCatalog_.refreshEndpoint(tbl);
       // Only use vended credentials when vending is enabled in the catalog config. Some
       // REST catalogs return storage credentials regardless of the access-delegation
       // header; honouring the flag keeps the behaviour predictable for operators.
       List<Credential> credentials = iceCatalog_.isVendedCredentialsEnabled()
-          ? Credential.extract(tbl.io()) : Collections.emptyList();
+          ? Credential.extract(tbl.io())
+          : Collections.emptyList();
       msTable.setTableName(getIcebergTableName(tbl));
       msTable.setSd(createStorageDescriptor(tbl));
       // Iceberg partitioning is not stored in HMS.
@@ -251,13 +256,47 @@ public class IcebergMetaProvider implements MetaProvider {
       // of this HMS capability.
       MetastoreShim.setTableAccessType(msTable, ACCESSTYPE_READ);
       long loadingTime = System.currentTimeMillis();
+      TCredentialRefreshEndpoint endpoint = refreshEndpoint == null ? null
+          : new TCredentialRefreshEndpoint(dbName, tableName, iceCatalog_.getUri(),
+              refreshEndpoint);
       TableMetaRef ref = new TableMetaRefImpl(dbName, tableName, msTable, tbl,
-          loadingTime, credentials);
+          loadingTime, credentials, endpoint);
       return Pair.create(msTable, ref);
     } catch (ImpalaRuntimeException | IcebergTableLoadingException | RESTException
         | NoSuchNamespaceException | NoSuchTableException | NotFoundException e) {
       throw new TException(
           String.format("Error loading Iceberg table %s.%s", dbName, tableName), e);
+    }
+  }
+
+  /**
+   * Returns the current storage credentials of the given table from the catalog, for a
+   * backend whose credentials of the table have expired, from 'refreshEndpoint', the
+   * loadCredentials endpoint the catalog vended when the query was planned. Returns an
+   * empty list if this catalog does not vend credentials, or did not vend the endpoint:
+   * the table is then another catalog's, and this catalog would send its own session to
+   * the endpoint. Fails if there is no endpoint.
+   */
+  @Override
+  public List<Credential> fetchCredentials(String dbName, String tableName,
+      TCredentialRefreshEndpoint refreshEndpoint) throws TException {
+    if (!iceCatalog_.isVendedCredentialsEnabled()) return Collections.emptyList();
+    if (refreshEndpoint == null) {
+      throw new TException(String.format("The catalog vended no refresh endpoint for "
+          + "Iceberg table %s.%s, so its credentials cannot be refreshed.",
+          dbName, tableName));
+    }
+    // An endpoint vended by another catalog: the table is not this catalog's, and this
+    // catalog would send its own session to it.
+    if (!iceCatalog_.getUri().equals(refreshEndpoint.getCatalog_uri())) {
+      return Collections.emptyList();
+    }
+    TableIdentifier tableId = TableIdentifier.of(Namespace.of(dbName), tableName);
+    try {
+      return iceCatalog_.loadCredentials(tableId, refreshEndpoint.getEndpoint());
+    } catch (Exception e) {
+      throw new TException(String.format(
+          "Error loading the credentials of Iceberg table %s.%s", dbName, tableName), e);
     }
   }
 
@@ -528,10 +567,13 @@ public class IcebergMetaProvider implements MetaProvider {
     private final HdfsPartitionLocationCompressor partitionLocationCompressor_;
     private final org.apache.iceberg.Table iceApiTbl_;
     private final List<Credential> credentials_;
+    // Null if the catalog vended no refresh endpoint with the table.
+    private final TCredentialRefreshEndpoint credentialRefreshEndpoint_;
 
     public TableMetaRefImpl(String dbName, String tableName, Table msTable,
         org.apache.iceberg.Table iceApiTbl, long loadingTimeMs,
-        List<Credential> credentials) {
+        List<Credential> credentials,
+        TCredentialRefreshEndpoint credentialRefreshEndpoint) {
       this.dbName_ = dbName;
       this.tableName_ = tableName;
       this.msTable_ = msTable;
@@ -541,6 +583,7 @@ public class IcebergMetaProvider implements MetaProvider {
           msTable.getPartitionKeysSize(),
           Lists.newArrayList(msTable.getSd().getLocation()));
       this.credentials_ = credentials;
+      this.credentialRefreshEndpoint_ = credentialRefreshEndpoint;
     }
 
     @Override
@@ -589,6 +632,11 @@ public class IcebergMetaProvider implements MetaProvider {
     @Override
     public List<Credential> getCredentials() {
       return credentials_;
+    }
+
+    @Override
+    public TCredentialRefreshEndpoint getCredentialRefreshEndpoint() {
+      return credentialRefreshEndpoint_;
     }
 
     @Override
