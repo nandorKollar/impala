@@ -105,20 +105,13 @@ public class VendedS3CredentialsProvider
     List<TCredential> fetch(TFetchVendedCredentialsParams params) throws IOException;
   }
 
-  /** A credential and the times it was obtained and expires at (epoch ms). */
+  /**
+   * A credential and the times the provider obtained it and it expires at (epoch ms).
+   * 'expiresAtMs' is Long.MAX_VALUE when the credential does not expire.
+   */
   @VisibleForTesting
-  static final class Current {
-    final AwsCredentials credentials;
-    final long obtainedAtMs;
-    // Long.MAX_VALUE when the credential does not expire.
-    final long expiresAtMs;
-
-    Current(AwsCredentials credentials, long obtainedAtMs, long expiresAtMs) {
-      this.credentials = credentials;
-      this.obtainedAtMs = obtainedAtMs;
-      this.expiresAtMs = expiresAtMs;
-    }
-  }
+  record TimedCredential(AwsCredentials credentials, long obtainedAtMs,
+      long expiresAtMs) {}
 
   private final String connectionId_;
   private final String table_;
@@ -127,7 +120,7 @@ public class VendedS3CredentialsProvider
   private final LongSupplier clock_;
   private final CachedSupplier<AwsCredentials> supplier_;
   // The latest credential, written only by refresh(), which CachedSupplier serializes.
-  private volatile Current current_;
+  private volatile TimedCredential current_;
 
   /** Called by S3A (S3AUtils.getInstanceFromReflection()) for each connection. */
   public VendedS3CredentialsProvider(URI uri, Configuration conf) {
@@ -147,7 +140,7 @@ public class VendedS3CredentialsProvider
         conf.get(SECRET_KEY), conf.get(SESSION_TOKEN));
     Preconditions.checkArgument(initial != null,
         "No vended key material for prefix %s", prefix_);
-    current_ = new Current(initial, clock_.getAsLong(),
+    current_ = new TimedCredential(initial, clock_.getAsLong(),
         toExpiresAtMs(requiredLong(conf, EXPIRES_AT_MS)));
     CachedSupplier.Builder<AwsCredentials> builder =
         CachedSupplier.builder(this::refresh).cachedValueName(toString());
@@ -174,10 +167,10 @@ public class VendedS3CredentialsProvider
 
   /** When 'c' is due for a refresh (epoch ms). */
   @VisibleForTesting
-  static long refreshAtMs(Current c) {
-    if (c.expiresAtMs == Long.MAX_VALUE) return Long.MAX_VALUE;
-    long lifetimeMs = Math.max(0, c.expiresAtMs - c.obtainedAtMs);
-    return c.expiresAtMs - Math.min(MAX_REFRESH_AHEAD_MS, lifetimeMs / 2);
+  static long refreshAtMs(TimedCredential c) {
+    if (c.expiresAtMs() == Long.MAX_VALUE) return Long.MAX_VALUE;
+    long lifetimeMs = Math.max(0, c.expiresAtMs() - c.obtainedAtMs());
+    return c.expiresAtMs() - Math.min(MAX_REFRESH_AHEAD_MS, lifetimeMs / 2);
   }
 
   /**
@@ -188,15 +181,15 @@ public class VendedS3CredentialsProvider
   @VisibleForTesting
   RefreshResult<AwsCredentials> refresh() {
     long nowMs = clock_.getAsLong();
-    Current cur = current_;
+    TimedCredential cur = current_;
     if (nowMs < refreshAtMs(cur)) return result(cur, nowMs);
     String failure;
     try {
-      Current fresh = pickCredential(fetcher_.fetch(
-          new TFetchVendedCredentialsParams(connectionId_, cur.expiresAtMs)), nowMs);
-      if (fresh != null && fresh.expiresAtMs > cur.expiresAtMs) {
+      TimedCredential fresh = pickCredential(fetcher_.fetch(
+          new TFetchVendedCredentialsParams(connectionId_, cur.expiresAtMs())), nowMs);
+      if (fresh != null && fresh.expiresAtMs() > cur.expiresAtMs()) {
         LOG.info("Refreshed the vended credential of {}, expires at {}.", this,
-            Instant.ofEpochMilli(fresh.expiresAtMs));
+            Instant.ofEpochMilli(fresh.expiresAtMs()));
         current_ = fresh;
         return result(fresh, nowMs);
       }
@@ -205,13 +198,13 @@ public class VendedS3CredentialsProvider
     } catch (IOException | RuntimeException e) {
       failure = e.getMessage();
     }
-    if (nowMs >= cur.expiresAtMs) {
+    if (nowMs >= cur.expiresAtMs()) {
       throw SdkClientException.create("The vended credential of " + this
-          + " expired at " + Instant.ofEpochMilli(cur.expiresAtMs)
+          + " expired at " + Instant.ofEpochMilli(cur.expiresAtMs())
           + " and could not be refreshed: " + failure);
     }
     LOG.warn("Could not refresh the vended credential of {}, keeping it until it "
-        + "expires at {}: {}", this, Instant.ofEpochMilli(cur.expiresAtMs), failure);
+        + "expires at {}: {}", this, Instant.ofEpochMilli(cur.expiresAtMs()), failure);
     return result(cur, nowMs);
   }
 
@@ -220,12 +213,12 @@ public class VendedS3CredentialsProvider
    * sooner than RETRY_INTERVAL_MS from 'nowMs' so a credential that could not be
    * refreshed is not asked for again right away.
    */
-  private static RefreshResult<AwsCredentials> result(Current c, long nowMs) {
-    RefreshResult.Builder<AwsCredentials> b = RefreshResult.builder(c.credentials);
-    if (c.expiresAtMs == Long.MAX_VALUE) return b.build();
-    long prefetchMs = Math.min(c.expiresAtMs,
+  private static RefreshResult<AwsCredentials> result(TimedCredential c, long nowMs) {
+    RefreshResult.Builder<AwsCredentials> b = RefreshResult.builder(c.credentials());
+    if (c.expiresAtMs() == Long.MAX_VALUE) return b.build();
+    long prefetchMs = Math.min(c.expiresAtMs(),
         Math.max(refreshAtMs(c), nowMs + RETRY_INTERVAL_MS));
-    return b.staleTime(Instant.ofEpochMilli(c.expiresAtMs))
+    return b.staleTime(Instant.ofEpochMilli(c.expiresAtMs()))
         .prefetchTime(Instant.ofEpochMilli(prefetchMs))
         .build();
   }
@@ -236,7 +229,7 @@ public class VendedS3CredentialsProvider
    * none does.
    */
   @VisibleForTesting
-  Current pickCredential(List<TCredential> credentials, long nowMs) {
+  TimedCredential pickCredential(List<TCredential> credentials, long nowMs) {
     TCredential best = null;
     for (TCredential c : credentials) {
       if (!covers(c.getPrefix(), prefix_)) continue;
@@ -247,7 +240,7 @@ public class VendedS3CredentialsProvider
     AwsCredentials creds = toAwsCredentials(
         config.get(ACCESS_KEY), config.get(SECRET_KEY), config.get(SESSION_TOKEN));
     if (creds == null) return null;
-    return new Current(creds, nowMs,
+    return new TimedCredential(creds, nowMs,
         toExpiresAtMs(best.isSetExpires_at_ms() ? best.getExpires_at_ms() : 0));
   }
 

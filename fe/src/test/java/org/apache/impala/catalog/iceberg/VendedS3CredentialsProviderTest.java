@@ -109,14 +109,14 @@ public class VendedS3CredentialsProviderTest {
     // A long-lived credential is refreshed MAX_REFRESH_AHEAD_MS before it expires, a
     // short-lived one halfway through, one that does not expire never.
     assertEquals(START_MS + HOUR_MS - MAX_REFRESH_AHEAD_MS,
-        VendedS3CredentialsProvider.refreshAtMs(new VendedS3CredentialsProvider.Current(
-            null, START_MS, START_MS + HOUR_MS)));
-    assertEquals(START_MS + 2 * 60_000L,
-        VendedS3CredentialsProvider.refreshAtMs(new VendedS3CredentialsProvider.Current(
-            null, START_MS, START_MS + 4 * 60_000L)));
-    assertEquals(Long.MAX_VALUE,
-        VendedS3CredentialsProvider.refreshAtMs(new VendedS3CredentialsProvider.Current(
-            null, START_MS, Long.MAX_VALUE)));
+        refreshAtMs(START_MS, START_MS + HOUR_MS));
+    assertEquals(START_MS + 2 * 60_000L, refreshAtMs(START_MS, START_MS + 4 * 60_000L));
+    assertEquals(Long.MAX_VALUE, refreshAtMs(START_MS, Long.MAX_VALUE));
+  }
+
+  private static long refreshAtMs(long obtainedAtMs, long expiresAtMs) {
+    return VendedS3CredentialsProvider.refreshAtMs(
+        new VendedS3CredentialsProvider.TimedCredential(null, obtainedAtMs, expiresAtMs));
   }
 
   @Test
