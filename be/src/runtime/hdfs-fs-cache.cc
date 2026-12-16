@@ -92,12 +92,16 @@ bool UseRefreshingProvider(const CredentialEntry& cred) {
   return it != cred.config.end() && it->second == S3A_TEMPORARY_CREDENTIALS_PROVIDER;
 }
 
-// The cache key suffix for a connection that refreshes its credential: the table and the
-// prefix, without the key material or a query, so that every query that reads the prefix
-// shares the connection whichever credential it was planned with (see the class comment).
+// The cache key suffix for a connection that refreshes its credential: the catalog, the
+// table and the prefix, without the key material or a query, so that every query that
+// reads the prefix shares the connection whichever credential it was planned with (see
+// the class comment). The catalog, which the frontend sets in the credential's config,
+// keeps apart the same-named tables of different catalogs.
 string RefreshingCredentialKey(const CredentialEntry& cred) {
-  return "refreshing" + string(1, '\0') + cred.table_db + '.' + cred.table_name + '\0'
-      + cred.prefix;
+  auto catalog = cred.config.find(VENDED_CONF_PREFIX + "catalog");
+  return "refreshing" + string(1, '\0')
+      + (catalog == cred.config.end() ? string() : catalog->second) + '\0'
+      + cred.table_db + '.' + cred.table_name + '\0' + cred.prefix;
 }
 
 // Returns the config of 'cred' with S3A's provider replaced by

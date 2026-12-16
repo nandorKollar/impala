@@ -73,6 +73,7 @@ import org.apache.impala.analysis.TimeTravelSpec;
 import org.apache.impala.analysis.TimeTravelSpec.Kind;
 import org.apache.impala.catalog.CatalogObject.ThriftObjectType;
 import org.apache.impala.catalog.iceberg.GroupedContentFiles;
+import org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider;
 import org.apache.impala.common.AnalysisException;
 import org.apache.impala.common.Credential;
 import org.apache.impala.common.FileSystemUtil;
@@ -82,6 +83,7 @@ import org.apache.impala.fb.FbFileBlock;
 import org.apache.impala.service.BackendConfig;
 import org.apache.impala.thrift.TColumn;
 import org.apache.impala.thrift.TCompressionCodec;
+import org.apache.impala.thrift.TCredential;
 import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.THdfsCompression;
 import org.apache.impala.thrift.THdfsFileDesc;
@@ -1007,11 +1009,19 @@ public interface FeIcebergTable extends FeFsTable {
       // Credentials must not be serialized on the FULL path: COPY TESTCASE uses it to
       // serialize tables into testcase files, so the credentials would be persisted.
       if (type == ThriftObjectType.DESCRIPTOR_ONLY) {
+        String catalogName = icebergTable.getCatalogName();
         for (Credential cred : icebergTable.getCredentials()) {
           // Skip credentials that yield no Hadoop-native config (e.g. an unsupported
           // storage scheme); the backend cannot consume them.
           if (cred.toHadoopConfig().isEmpty()) continue;
-          tIcebergTable.addToCredentials(cred.toThrift());
+          TCredential tCred = cred.toThrift();
+          // The backend keeps the connections of different catalogs' tables apart.
+          if (catalogName != null) {
+            Map<String, String> config = new HashMap<>(tCred.getConfig());
+            config.put(VendedS3CredentialsProvider.CATALOG, catalogName);
+            tCred.setConfig(config);
+          }
+          tIcebergTable.addToCredentials(tCred);
         }
       }
       return tIcebergTable;

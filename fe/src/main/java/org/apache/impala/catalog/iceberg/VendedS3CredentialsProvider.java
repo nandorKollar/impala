@@ -80,6 +80,11 @@ public class VendedS3CredentialsProvider
   // hdfs-fs-cache.cc); keep them in sync with it.
   public static final String CONF_PREFIX = "impala.vended-credentials.";
   public static final String CONNECTION_ID = CONF_PREFIX + "connection-id";
+  // The catalog that vended the credential, set by the frontend for every vended
+  // credential in a plan (FeIcebergTable). Not read by the provider: the backend keys a
+  // refreshing connection by it, since tables of different catalogs can have the same
+  // name (see RefreshingCredentialKey() in hdfs-fs-cache.cc).
+  public static final String CATALOG = CONF_PREFIX + "catalog";
   public static final String TABLE_DB = CONF_PREFIX + "table-db";
   public static final String TABLE_NAME = CONF_PREFIX + "table-name";
   public static final String PREFIX = CONF_PREFIX + "prefix";

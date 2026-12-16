@@ -291,11 +291,13 @@ TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
   const string tbl = "file:///tmp/hdfs-fs-cache-test/refreshing/db/tbl";
   const string tbl_file = tbl + "/data/f.parq";
   // The local filesystem ignores the S3A settings, so the provider is never created.
-  auto session_cred = [&](const string& secret, int64_t expiry_ms) {
+  auto session_cred = [&](const string& secret, int64_t expiry_ms,
+                          const string& catalog = "rest_1") {
     CredentialEntry cred = MakeCredential(tbl, secret, expiry_ms);
     cred.config["fs.s3a.session.token"] = "token-" + secret;
     cred.config["fs.s3a.aws.credentials.provider"] =
         "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+    cred.config["impala.vended-credentials.catalog"] = catalog;
     return cred;
   };
   const int64_t now_ms = UnixMillis();
@@ -312,9 +314,17 @@ TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
   EXPECT_EQ(fs, GetConnection(tbl_file, query_2));
   EXPECT_EQ(fs, GetConnection(tbl_file, query_3));
 
+  // A table of the same name in another catalog gets its own connection.
+  const CredentialEntry other_catalog_cred =
+      session_cred("secret-3", now_ms + hour_ms, "rest_2");
+  QueryState* other_catalog_query = CreateQuery(&test_env, 5, &other_catalog_cred);
+  EXPECT_NE(fs, GetConnection(tbl_file, other_catalog_query));
+  cache->ReleaseQueryConnections(other_catalog_query->query_id());
+
   // The id its provider is configured with, see GetConnection().
   const string cache_key = HdfsFsCache::BuildCacheKey("file:///",
-      "refreshing" + string(1, '\0') + "db.tbl" + '\0' + tbl, nullptr);
+      "refreshing" + string(1, '\0') + "rest_1" + '\0' + "db.tbl" + '\0' + tbl,
+      nullptr);
   const string connection_id = Substitute("$0",
       HashUtil::FastHash64(cache_key.data(), cache_key.size(), 0));
 

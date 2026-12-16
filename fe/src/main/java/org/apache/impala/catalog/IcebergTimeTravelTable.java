@@ -286,6 +286,11 @@ class ForwardingFeIcebergTable implements FeIcebergTable {
   }
 
   @Override
+  public String getCatalogName() {
+    return base.getCatalogName();
+  }
+
+  @Override
   public Map<String, TIcebergPartitionStats> getIcebergPartitionStats() {
     return base.getIcebergPartitionStats();
   }
