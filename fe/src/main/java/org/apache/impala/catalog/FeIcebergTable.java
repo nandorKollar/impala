@@ -1010,15 +1010,21 @@ public interface FeIcebergTable extends FeFsTable {
       // serialize tables into testcase files, so the credentials would be persisted.
       if (type == ThriftObjectType.DESCRIPTOR_ONLY) {
         String catalogName = icebergTable.getCatalogName();
+        boolean refreshable = icebergTable.getCredentialRefreshEndpoint() != null;
         for (Credential cred : icebergTable.getCredentials()) {
           // Skip credentials that yield no Hadoop-native config (e.g. an unsupported
           // storage scheme); the backend cannot consume them.
           if (cred.toHadoopConfig().isEmpty()) continue;
           TCredential tCred = cred.toThrift();
-          // The backend keeps the connections of different catalogs' tables apart.
-          if (catalogName != null) {
+          // The backend keeps the connections of different catalogs' tables apart, and
+          // refreshes the credentials of the tables whose catalog vended a refresh
+          // endpoint (see VendedS3CredentialsProvider).
+          if (catalogName != null || refreshable) {
             Map<String, String> config = new HashMap<>(tCred.getConfig());
-            config.put(VendedS3CredentialsProvider.CATALOG, catalogName);
+            if (catalogName != null) {
+              config.put(VendedS3CredentialsProvider.CATALOG, catalogName);
+            }
+            if (refreshable) config.put(VendedS3CredentialsProvider.REFRESHABLE, "true");
             tCred.setConfig(config);
           }
           tIcebergTable.addToCredentials(tCred);

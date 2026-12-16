@@ -50,10 +50,12 @@ public class CredentialScheme {
       "s3.session-token-expires-at-ms";
 
   // The Hadoop credential-provider class to set when S3 session credentials are present.
-  // TemporaryAWSCredentialsProvider requires an access key, secret key AND a session
-  // token; it must not be selected for plain (non-session) access/secret keys.
-  private static final String TEMPORARY_AWS_CREDENTIALS_PROVIDER =
-      "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+  // It serves them like TemporaryAWSCredentialsProvider, and refreshes them when the
+  // backend sets it up for that (see VendedS3CredentialsProvider). Like that provider,
+  // it is not selected for plain (non-session) access/secret keys, which S3A's default
+  // providers serve.
+  private static final String VENDED_S3_CREDENTIALS_PROVIDER =
+      "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
 
   private static final CredentialScheme S3_SCHEME = new CredentialScheme(
       new ConfigTranslator(List.of(
@@ -64,7 +66,7 @@ public class CredentialScheme {
           new TranslationRule.ProgrammaticRule((source, output) -> {
             if (source.containsKey(S3_SESSION_TOKEN)) {
               output.put(
-                  "fs.s3a.aws.credentials.provider", TEMPORARY_AWS_CREDENTIALS_PROVIDER);
+                  "fs.s3a.aws.credentials.provider", VENDED_S3_CREDENTIALS_PROVIDER);
             }
           })), /*passThroughRemaining*/ false),
       S3_SESSION_TOKEN_EXPIRES_AT_MS, 1L);

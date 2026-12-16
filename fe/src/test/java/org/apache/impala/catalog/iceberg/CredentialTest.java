@@ -114,7 +114,7 @@ public class CredentialTest {
     assertEquals("AKID", hadoopConfig.get("fs.s3a.access.key"));
     assertEquals("SECRET", hadoopConfig.get("fs.s3a.secret.key"));
     assertEquals("TOKEN", hadoopConfig.get("fs.s3a.session.token"));
-    assertEquals("org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider",
+    assertEquals(VendedS3CredentialsProvider.class.getName(),
         hadoopConfig.get("fs.s3a.aws.credentials.provider"));
   }
 
@@ -124,8 +124,8 @@ public class CredentialTest {
     config.put("s3.access-key-id", "AKID");
     config.put("s3.secret-access-key", "SECRET");
 
-    // TemporaryAWSCredentialsProvider requires a session token, it must not be selected
-    // for plain access/secret keys.
+    // The vended provider is only selected for session credentials; S3A's default
+    // providers serve plain access/secret keys.
     Map<String, String> hadoopConfig =
         credential("s3a://bucket/warehouse/", config).toHadoopConfig();
 

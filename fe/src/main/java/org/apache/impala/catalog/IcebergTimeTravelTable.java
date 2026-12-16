@@ -39,6 +39,7 @@ import org.apache.impala.common.FileSystemUtil;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.thrift.TCatalogObjectType;
 import org.apache.impala.thrift.TCompressionCodec;
+import org.apache.impala.thrift.TCredentialRefreshEndpoint;
 import org.apache.impala.thrift.THdfsTable;
 import org.apache.impala.thrift.TIcebergCatalog;
 import org.apache.impala.thrift.TIcebergFileFormat;
@@ -288,6 +289,11 @@ class ForwardingFeIcebergTable implements FeIcebergTable {
   @Override
   public String getCatalogName() {
     return base.getCatalogName();
+  }
+
+  @Override
+  public TCredentialRefreshEndpoint getCredentialRefreshEndpoint() {
+    return base.getCredentialRefreshEndpoint();
   }
 
   @Override

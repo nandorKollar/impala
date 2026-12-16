@@ -198,6 +198,22 @@ public class VendedS3CredentialsProviderTest {
   }
 
   @Test
+  public void testStaticWithoutConnectionId() {
+    // Without the backend's refresh keys, e.g. in the frontend's FileIOs, the provider
+    // serves the vended keys as they are, like TemporaryAWSCredentialsProvider.
+    Configuration conf = new Configuration(false);
+    conf.set(VendedS3CredentialsProvider.ACCESS_KEY, "ak0");
+    conf.set(VendedS3CredentialsProvider.SECRET_KEY, "sk0");
+    conf.set(VendedS3CredentialsProvider.SESSION_TOKEN, "tok0");
+    VendedS3CredentialsProvider p = new VendedS3CredentialsProvider(null, conf);
+    AwsSessionCredentials creds = (AwsSessionCredentials) p.resolveCredentials();
+    assertEquals("ak0", creds.accessKeyId());
+    assertEquals("tok0", creds.sessionToken());
+    assertSame(creds, p.resolveCredentials());
+    p.close();
+  }
+
+  @Test
   public void testMissingConfig() {
     Configuration conf = conf(START_MS + HOUR_MS);
     conf.unset(VendedS3CredentialsProvider.TABLE_NAME);

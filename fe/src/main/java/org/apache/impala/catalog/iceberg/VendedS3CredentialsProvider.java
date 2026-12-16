@@ -54,13 +54,18 @@ import software.amazon.awssdk.utils.cache.RefreshResult;
  * REST catalog and replaces it before it expires, so that an S3A connection keeps working
  * past the expiry of the credential it was built with.
  *
- * The backend (HdfsFsCache) sets this class as fs.s3a.aws.credentials.provider of a
- * connection built for an expiring vended credential, in place of
- * TemporaryAWSCredentialsProvider, and passes the vended key material in the usual
- * fs.s3a.* keys plus the keys under {@link #CONF_PREFIX}: the connection's id, the table
- * the credential was vended for, its storage prefix and its expiry. The connection is
- * shared by every query that reads the prefix. The provider starts with the key material
- * it was built with. Shortly before it expires (see {@link #refreshAtMs}) the provider
+ * The frontend sets this class as fs.s3a.aws.credentials.provider of every vended S3
+ * session credential (CredentialScheme), next to the vended key material in the usual
+ * fs.s3a.* keys. By default the provider serves that key material as it is, like
+ * TemporaryAWSCredentialsProvider: in the frontend's own FileIOs, and on connections that
+ * cannot be refreshed. For an expiring credential of a table whose catalog vended a
+ * refresh endpoint, which the frontend marks with {@link #REFRESHABLE} in the plan, the
+ * backend (HdfsFsCache) adds the keys under {@link #CONF_PREFIX} that make the provider
+ * refresh it: the connection's id, the table, the storage prefix and the expiry. Such a
+ * connection is shared by every query that reads the prefix.
+ *
+ * A refreshing provider starts with the key material it was built with. Shortly before it
+ * expires (see {@link #refreshAtMs}) the provider
  * asks the backend for a credential that expires later, through
  * FeSupport.NativeFetchVendedCredentials() (HdfsFsCache::FetchVendedCredentials()). The
  * backend returns the newest one a query brought to the connection, without a network
@@ -76,8 +81,8 @@ public class VendedS3CredentialsProvider
   private static final Logger LOG =
       LoggerFactory.getLogger(VendedS3CredentialsProvider.class);
 
-  // The config keys set by the backend (see AddRefreshingProvider() in
-  // hdfs-fs-cache.cc); keep them in sync with it.
+  // The config keys set by the backend (see AddRefreshKeys() in hdfs-fs-cache.cc), except
+  // CATALOG and REFRESHABLE, which the frontend sets; keep them in sync with it.
   public static final String CONF_PREFIX = "impala.vended-credentials.";
   public static final String CONNECTION_ID = CONF_PREFIX + "connection-id";
   // The catalog that vended the credential, set by the frontend for every vended
@@ -85,6 +90,10 @@ public class VendedS3CredentialsProvider
   // refreshing connection by it, since tables of different catalogs can have the same
   // name (see RefreshingCredentialKey() in hdfs-fs-cache.cc).
   public static final String CATALOG = CONF_PREFIX + "catalog";
+  // Set by the frontend to "true" for the vended credentials in a plan of a table whose
+  // catalog vended a refresh endpoint (FeIcebergTable). Not read by the provider: the
+  // backend only refreshes such credentials.
+  public static final String REFRESHABLE = CONF_PREFIX + "refreshable";
   public static final String TABLE_DB = CONF_PREFIX + "table-db";
   public static final String TABLE_NAME = CONF_PREFIX + "table-name";
   public static final String PREFIX = CONF_PREFIX + "prefix";
@@ -118,33 +127,49 @@ public class VendedS3CredentialsProvider
   record TimedCredential(AwsCredentials credentials, long obtainedAtMs,
       long expiresAtMs) {}
 
+  // The connection's id, table and prefix. Null for a static provider.
   private final String connectionId_;
   private final String table_;
   private final String prefix_;
+  // Null for a static provider.
   private final Fetcher fetcher_;
   private final LongSupplier clock_;
+  // Null for a static provider.
   private final CachedSupplier<AwsCredentials> supplier_;
   // The latest credential, written only by refresh(), which CachedSupplier serializes.
   private volatile TimedCredential current_;
 
-  /** Called by S3A (S3AUtils.getInstanceFromReflection()) for each connection. */
+  /**
+   * Called by S3A (S3AUtils.getInstanceFromReflection()) for each connection. Refreshes
+   * the credential when the backend set the connection up for it (CONNECTION_ID), and
+   * serves the vended key material as it is otherwise.
+   */
   public VendedS3CredentialsProvider(URI uri, Configuration conf) {
-    this(conf, VendedS3CredentialsProvider::fetchFromCoordinator,
+    this(conf, conf.getTrimmed(CONNECTION_ID) == null ? null
+            : VendedS3CredentialsProvider::fetchFromBackend,
         System::currentTimeMillis, /*background=*/true);
   }
 
+  /** A static provider when 'fetcher' is null, a refreshing one otherwise. */
   @VisibleForTesting
   VendedS3CredentialsProvider(Configuration conf, Fetcher fetcher, LongSupplier clock,
       boolean background) {
-    connectionId_ = required(conf, CONNECTION_ID);
-    table_ = required(conf, TABLE_DB) + "." + required(conf, TABLE_NAME);
-    prefix_ = required(conf, PREFIX);
     fetcher_ = fetcher;
     clock_ = clock;
     AwsCredentials initial = toAwsCredentials(conf.get(ACCESS_KEY),
         conf.get(SECRET_KEY), conf.get(SESSION_TOKEN));
-    Preconditions.checkArgument(initial != null,
-        "No vended key material for prefix %s", prefix_);
+    Preconditions.checkArgument(initial != null, "No vended key material");
+    if (fetcher == null) {
+      connectionId_ = null;
+      table_ = null;
+      prefix_ = null;
+      current_ = new TimedCredential(initial, clock_.getAsLong(), Long.MAX_VALUE);
+      supplier_ = null;
+      return;
+    }
+    connectionId_ = required(conf, CONNECTION_ID);
+    table_ = required(conf, TABLE_DB) + "." + required(conf, TABLE_NAME);
+    prefix_ = required(conf, PREFIX);
     current_ = new TimedCredential(initial, clock_.getAsLong(),
         toExpiresAtMs(requiredLong(conf, EXPIRES_AT_MS)));
     CachedSupplier.Builder<AwsCredentials> builder =
@@ -157,16 +182,17 @@ public class VendedS3CredentialsProvider
 
   @Override
   public AwsCredentials resolveCredentials() {
-    return supplier_.get();
+    return supplier_ == null ? current_.credentials() : supplier_.get();
   }
 
   @Override
   public void close() {
-    supplier_.close();
+    if (supplier_ != null) supplier_.close();
   }
 
   @Override
   public String toString() {
+    if (fetcher_ == null) return "VendedS3CredentialsProvider(static)";
     return "VendedS3CredentialsProvider(table=" + table_ + ", prefix=" + prefix_ + ")";
   }
 
@@ -278,7 +304,7 @@ public class VendedS3CredentialsProvider
     return Long.parseLong(required(conf, key));
   }
 
-  private static List<TCredential> fetchFromCoordinator(
+  private static List<TCredential> fetchFromBackend(
       TFetchVendedCredentialsParams params) throws IOException {
     TFetchVendedCredentialsResult result;
     try {

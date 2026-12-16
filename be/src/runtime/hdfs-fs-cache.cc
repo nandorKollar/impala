@@ -74,22 +74,25 @@ string CredentialKey(const string& prefix, const map<string, string>& props) {
   return prefix + '\0' + std::to_string(digest);
 }
 
-// The S3A credentials provider the frontend sets for S3 session credentials, and the
-// provider that replaces it so the connection refreshes them (see AddRefreshingProvider).
+// The S3A credentials provider the frontend sets for vended S3 session credentials. It
+// serves them as they are, unless its config has the keys AddRefreshKeys() adds.
 const string S3A_CREDENTIALS_PROVIDER_KEY = "fs.s3a.aws.credentials.provider";
-const string S3A_TEMPORARY_CREDENTIALS_PROVIDER =
-    "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
 const string VENDED_CREDENTIALS_PROVIDER =
     "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
-// Config keys read by VendedS3CredentialsProvider; keep them in sync with it.
+// Config keys of VendedS3CredentialsProvider; keep them in sync with it.
 const string VENDED_CONF_PREFIX = "impala.vended-credentials.";
 
-// True when the connection for 'cred' should refresh the credential itself: it is an
-// S3 session credential that expires.
+// True when the connection for 'cred' should refresh the credential: it is an expiring
+// S3 session credential, served by VendedS3CredentialsProvider, of a table whose catalog
+// vended a refresh endpoint (the frontend marks those as refreshable).
 bool UseRefreshingProvider(const CredentialEntry& cred) {
   if (cred.expiry_ms == 0 || cred.table_db.empty()) return false;
-  auto it = cred.config.find(S3A_CREDENTIALS_PROVIDER_KEY);
-  return it != cred.config.end() && it->second == S3A_TEMPORARY_CREDENTIALS_PROVIDER;
+  auto provider = cred.config.find(S3A_CREDENTIALS_PROVIDER_KEY);
+  if (provider == cred.config.end() || provider->second != VENDED_CREDENTIALS_PROVIDER) {
+    return false;
+  }
+  auto refreshable = cred.config.find(VENDED_CONF_PREFIX + "refreshable");
+  return refreshable != cred.config.end() && refreshable->second == "true";
 }
 
 // The cache key suffix for a connection that refreshes its credential: the catalog, the
@@ -104,15 +107,13 @@ string RefreshingCredentialKey(const CredentialEntry& cred) {
       + cred.table_db + '.' + cred.table_name + '\0' + cred.prefix;
 }
 
-// Returns the config of 'cred' with S3A's provider replaced by
-// VendedS3CredentialsProvider, plus what that provider needs to refresh the credential
-// through FetchVendedCredentials() with 'connection_id'. The provider is created once per
-// connection, serves the vended key material and replaces it shortly before it expires,
-// so a connection outlives its first credential.
-map<string, string> AddRefreshingProvider(
+// Returns the config of 'cred' plus what its VendedS3CredentialsProvider needs to
+// refresh the credential through FetchVendedCredentials() with 'connection_id'. The
+// provider is created once per connection, serves the vended key material and replaces
+// it shortly before it expires, so a connection outlives its first credential.
+map<string, string> AddRefreshKeys(
     const CredentialEntry& cred, const string& connection_id) {
   map<string, string> props = cred.config;
-  props[S3A_CREDENTIALS_PROVIDER_KEY] = VENDED_CREDENTIALS_PROVIDER;
   props[VENDED_CONF_PREFIX + "connection-id"] = connection_id;
   props[VENDED_CONF_PREFIX + "table-db"] = cred.table_db;
   props[VENDED_CONF_PREFIX + "table-name"] = cred.table_name;
@@ -187,7 +188,7 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
   string credential_key;
   CredentialEntryPtr entry;
   const map<string, string>* cred_props = nullptr;
-  // Set for a connection that refreshes its credential, see AddRefreshingProvider(): it
+  // Set for a connection that refreshes its credential, see AddRefreshKeys(): it
   // is shared by every query that reads its prefix (see the class comment).
   map<string, string> refreshing_props;
   bool refreshing = false;
@@ -215,7 +216,7 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
   const string connection_id = refreshing ? Substitute("$0",
       HashUtil::FastHash64(cache_key.data(), cache_key.size(), 0)) : string();
   if (refreshing) {
-    refreshing_props = AddRefreshingProvider(*entry, connection_id);
+    refreshing_props = AddRefreshKeys(*entry, connection_id);
     cred_props = &refreshing_props;
   }
 

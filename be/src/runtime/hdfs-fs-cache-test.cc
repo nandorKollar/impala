@@ -296,8 +296,9 @@ TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
     CredentialEntry cred = MakeCredential(tbl, secret, expiry_ms);
     cred.config["fs.s3a.session.token"] = "token-" + secret;
     cred.config["fs.s3a.aws.credentials.provider"] =
-        "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+        "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
     cred.config["impala.vended-credentials.catalog"] = catalog;
+    cred.config["impala.vended-credentials.refreshable"] = "true";
     return cred;
   };
   const int64_t now_ms = UnixMillis();
@@ -320,6 +321,20 @@ TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
   QueryState* other_catalog_query = CreateQuery(&test_env, 5, &other_catalog_cred);
   EXPECT_NE(fs, GetConnection(tbl_file, other_catalog_query));
   cache->ReleaseQueryConnections(other_catalog_query->query_id());
+
+  // A session credential of a table without a refresh endpoint is not refreshed: its
+  // connection is keyed by its key material, like any other vended connection.
+  CredentialEntry static_cred_1 = session_cred("secret-4", now_ms + hour_ms);
+  static_cred_1.config.erase("impala.vended-credentials.refreshable");
+  CredentialEntry static_cred_2 = static_cred_1;
+  static_cred_2.config["fs.s3a.secret.key"] = "secret-5";
+  QueryState* static_query_1 = CreateQuery(&test_env, 6, &static_cred_1);
+  QueryState* static_query_2 = CreateQuery(&test_env, 7, &static_cred_2);
+  hdfsFS static_fs = GetConnection(tbl_file, static_query_1);
+  EXPECT_NE(fs, static_fs);
+  EXPECT_NE(static_fs, GetConnection(tbl_file, static_query_2));
+  cache->ReleaseQueryConnections(static_query_1->query_id());
+  cache->ReleaseQueryConnections(static_query_2->query_id());
 
   // The id its provider is configured with, see GetConnection().
   const string cache_key = HdfsFsCache::BuildCacheKey("file:///",
