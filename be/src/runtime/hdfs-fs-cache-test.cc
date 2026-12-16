@@ -32,9 +32,12 @@
 #include "runtime/runtime-state.h"
 #include "runtime/test-env.h"
 #include "testutil/gtest-util.h"
+#include "util/hash-util.h"
 #include "util/impalad-metrics.h"
 #include "util/metrics.h"
 #include "util/time.h"
+
+#include "gen-cpp/CatalogObjects_types.h"
 
 #include "common/names.h"
 
@@ -277,61 +280,69 @@ TEST(HdfsFsCacheTest, VendedConnectionFileHandles) {
 }
 
 // An expiring S3 session credential gets a connection whose credentials provider
-// refreshes it through the query's coordinator. Such a connection is bound to its query:
-// the queries with the same credential do not share it, and it is disconnected as soon
-// as its query released it, before the credential expires.
+// refreshes it. The connection is keyed by the table and the prefix only, so the queries
+// that read the prefix share it whichever credential they were planned with, and it
+// serves the provider the credential that expires last.
 TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
   TestEnv test_env;
   ASSERT_OK(test_env.Init());
-  DiskIoMgr* io_mgr = test_env.exec_env()->disk_io_mgr();
-  unique_ptr<RequestContext> reader = io_mgr->RegisterContext();
+  HdfsFsCache* cache = HdfsFsCache::instance();
 
-  const boost::filesystem::path tbl_dir = boost::filesystem::temp_directory_path()
-      / boost::filesystem::unique_path("hdfs-fs-cache-test-%%%%-%%%%") / "tbl";
-  boost::filesystem::create_directories(tbl_dir);
-  const string tbl = "file://" + tbl_dir.string();
-  string tbl_file = tbl + "/f.parq";
-  {
-    std::ofstream file((tbl_dir / "f.parq").string());
-    file << "data";
-  }
-
+  const string tbl = "file:///tmp/hdfs-fs-cache-test/refreshing/db/tbl";
+  const string tbl_file = tbl + "/data/f.parq";
   // The local filesystem ignores the S3A settings, so the provider is never created.
-  CredentialEntry session_cred =
-      MakeCredential(tbl, "secret-1", UnixMillis() + 60 * 60 * 1000);
-  session_cred.config["fs.s3a.session.token"] = "token-1";
-  session_cred.config["fs.s3a.aws.credentials.provider"] =
-      "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
-  QueryState* query_1 = CreateQuery(&test_env, 1, &session_cred);
-  QueryState* query_2 = CreateQuery(&test_env, 2, &session_cred);
-  hdfsFS fs_1 = GetConnection(tbl_file, query_1);
-  hdfsFS fs_2 = GetConnection(tbl_file, query_2);
-  EXPECT_NE(fs_1, fs_2);
-  EXPECT_EQ(fs_1, GetConnection(tbl_file, query_1));
+  auto session_cred = [&](const string& secret, int64_t expiry_ms) {
+    CredentialEntry cred = MakeCredential(tbl, secret, expiry_ms);
+    cred.config["fs.s3a.session.token"] = "token-" + secret;
+    cred.config["fs.s3a.aws.credentials.provider"] =
+        "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+    return cred;
+  };
+  const int64_t now_ms = UnixMillis();
+  const int64_t hour_ms = 60 * 60 * 1000;
+  const CredentialEntry cred_1 = session_cred("secret-1", now_ms + hour_ms);
+  const CredentialEntry cred_2 = session_cred("secret-2", now_ms + 2 * hour_ms);
+  QueryState* query_1 = CreateQuery(&test_env, 1, &cred_1);
+  QueryState* query_2 = CreateQuery(&test_env, 2, &cred_1);
+  QueryState* query_3 = CreateQuery(&test_env, 3, &cred_2);
 
-  // A credential that does not expire keeps the shared connection.
-  const CredentialEntry static_cred = MakeCredential(tbl, "secret-2");
-  QueryState* query_3 = CreateQuery(&test_env, 3, &static_cred);
-  QueryState* query_4 = CreateQuery(&test_env, 4, &static_cred);
-  EXPECT_EQ(GetConnection(tbl_file, query_3), GetConnection(tbl_file, query_4));
+  // The queries share one connection, even the one planned with another credential.
+  hdfsFS fs = GetConnection(tbl_file, query_1);
+  EXPECT_NE(GetConnection(tbl_file, nullptr), fs);
+  EXPECT_EQ(fs, GetConnection(tbl_file, query_2));
+  EXPECT_EQ(fs, GetConnection(tbl_file, query_3));
 
-  const int64_t initial_num_handles = NumCachedFileHandles();
-  {
-    FileHandleCache::Accessor accessor;
-    ASSERT_OK(io_mgr->GetCachedHdfsFileHandle(
-        fs_1, &tbl_file, /*mtime=*/1, reader.get(), &accessor));
+  // The id its provider is configured with, see GetConnection().
+  const string cache_key = HdfsFsCache::BuildCacheKey("file:///",
+      "refreshing" + string(1, '\0') + "db.tbl" + '\0' + tbl, nullptr);
+  const string connection_id = Substitute("$0",
+      HashUtil::FastHash64(cache_key.data(), cache_key.size(), 0));
+
+  // A provider with the first credential gets the one query 3 brought, without asking
+  // a coordinator.
+  vector<TCredential> creds;
+  ASSERT_OK(cache->FetchVendedCredentials(connection_id, cred_1.expiry_ms, &creds));
+  ASSERT_EQ(1, creds.size());
+  EXPECT_EQ(tbl, creds[0].prefix);
+  EXPECT_EQ(cred_2.expiry_ms, creds[0].expires_at_ms);
+  EXPECT_EQ("secret-2", creds[0].config["fs.s3a.secret.key"]);
+
+  // A provider that has it already needs a coordinator. These test queries have none,
+  // so the refresh fails, and the provider keeps its credential.
+  EXPECT_FALSE(
+      cache->FetchVendedCredentials(connection_id, cred_2.expiry_ms, &creds).ok());
+  EXPECT_FALSE(cache->FetchVendedCredentials("no-such-id", 0, &creds).ok());
+
+  // The connection outlives its queries while its credential is valid, for the next
+  // query that reads the prefix.
+  for (QueryState* qs : {query_1, query_2, query_3}) {
+    cache->ReleaseQueryConnections(qs->query_id());
   }
-  ASSERT_EQ(initial_num_handles + 1, NumCachedFileHandles());
-
-  // Releasing the query disconnects its connection, and closes the handle with it, even
-  // though the credential has not expired. The other query keeps its connection.
-  HdfsFsCache::instance()->ReleaseQueryConnections(query_1->query_id());
-  EXPECT_EQ(initial_num_handles, NumCachedFileHandles());
-  EXPECT_EQ(fs_2, GetConnection(tbl_file, query_2));
-
-  HdfsFsCache::instance()->ReleaseQueryConnections(query_2->query_id());
-  io_mgr->UnregisterContext(reader.get());
-  boost::filesystem::remove_all(tbl_dir.parent_path());
+  QueryState* query_4 = CreateQuery(&test_env, 4, &cred_1);
+  EXPECT_EQ(fs, GetConnection(tbl_file, query_4));
+  ASSERT_OK(cache->FetchVendedCredentials(connection_id, cred_1.expiry_ms, &creds));
+  EXPECT_EQ(cred_2.expiry_ms, creds[0].expires_at_ms);
+  cache->ReleaseQueryConnections(query_4->query_id());
 }
 
 }

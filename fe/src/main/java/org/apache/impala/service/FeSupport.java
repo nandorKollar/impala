@@ -247,8 +247,9 @@ public class FeSupport {
       deserializer.deserialize(thriftResult, result);
       return thriftResult;
     } catch (TException e) {
-      throw new InternalException("Couldn't fetch the vended credentials of table "
-          + params.getTable_db() + "." + params.getTable_name(), e);
+      throw new InternalException(
+          "Couldn't fetch vended credentials for connection " + params.getConnection_id(),
+          e);
     }
   }
 

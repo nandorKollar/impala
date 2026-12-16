@@ -29,10 +29,15 @@
 #include "common/hdfs.h"
 #include "common/status.h"
 #include "gen-cpp/Types_types.h"
+#include "runtime/query-credentials.h"
 
 namespace impala {
 
 class QueryState;
+class TCredential;
+
+/// Returns 'cred' in the Thrift form the frontend vends credentials in.
+TCredential CredentialEntryToThrift(const CredentialEntry& cred);
 
 /// A (process-wide) cache of hdfsFS objects.
 /// These connections are shared across all threads and kept open until the process
@@ -60,11 +65,18 @@ class QueryState;
 /// cache keys the handles by connection, so a handle opened with one credential is never
 /// handed to a query that reads the file with another one (or with none).
 ///
-/// An S3 session credential that expires is the exception: its connection is built
-/// with an S3A credentials provider that refreshes the credential through the query's
-/// coordinator shortly before it expires, so a long scan or write keeps working past
-/// the first credential's expiry. That provider is bound to the query, so is the
-/// connection: it is keyed by the query too and dropped once the query released it.
+/// An S3 session credential that expires is different: its connection is built with an
+/// S3A credentials provider (VendedS3CredentialsProvider) that replaces the credential
+/// shortly before it expires, so a long scan or write keeps working past the first
+/// credential's expiry. Such a connection is keyed by the table and the prefix only, not
+/// by the key material, so every query that reads the prefix shares it, whichever
+/// credential it was planned with. Each query offers its credential to the connection
+/// when it obtains it, and the connection keeps the one that expires last. When the
+/// provider refreshes (FetchVendedCredentials()), it gets that one if it expires later
+/// than its own, which needs no network call while queries keep coming; otherwise the
+/// table's credentials are fetched from the coordinator of a query that uses the
+/// connection. Like the others, the connection is dropped once no query uses it and its
+/// credential expired or it was idle for a while.
 class HdfsFsCache {
  public:
   using HdfsFsMap = boost::unordered_map<std::string, hdfsFS>;
@@ -109,6 +121,16 @@ class HdfsFsCache {
   /// no other live user are disconnected.
   void ReleaseQueryConnections(const TUniqueId& query_id);
 
+  /// Called by the credentials provider of a connection that refreshes its credential
+  /// (see the class comment), through FeSupport.NativeFetchVendedCredentials(), with the
+  /// 'connection_id' it was configured with and the expiry of its current credential.
+  /// Returns in 'credentials' the connection's newest credential if it expires later,
+  /// else the table's credentials from the coordinator of a query that uses the
+  /// connection. Fails when the connection is gone or no such query can be asked. Does
+  /// RPCs, so it must be called without 'lock_' held.
+  Status FetchVendedCredentials(const std::string& connection_id,
+      int64_t current_expiry_ms, std::vector<TCredential>* credentials);
+
   /// Get NameNode info from path, set error message if path is not valid.
   /// Exposed as a static method for testing purpose.
   static std::string GetNameNodeFromPath(const std::string& path, std::string* err);
@@ -128,10 +150,12 @@ class HdfsFsCache {
     std::string prefix;
     /// Expiry of the credential the connection was built with (epoch ms); 0 = never.
     uint64_t expiry_ms = 0;
-    /// True when the connection refreshes its credential through the coordinator of
-    /// its query (see AddRefreshingProvider() in the .cc). Only that query uses it, so
-    /// it is dropped once the query released it; 'expiry_ms' does not apply to it.
-    bool query_bound = false;
+    /// For a connection that refreshes its credential (see the class comment): how its
+    /// provider identifies it to FetchVendedCredentials(), and the credential for its
+    /// prefix that expires last, as a query brought it or a refresh fetched it.
+    /// 'expiry_ms' is that credential's expiry. Empty / null otherwise.
+    std::string connection_id;
+    CredentialEntryPtr credential;
     /// UnixMillis() of the last time a query obtained the connection from the cache.
     int64_t last_used_ms = 0;
     /// Queries that obtained the connection and have not been released yet.
@@ -153,6 +177,11 @@ class HdfsFsCache {
   /// released. 'lock_' must be held.
   void EvictStaleVendedConnectionsLocked(std::vector<hdfsFS>* to_disconnect);
 
+  /// Makes 'cred' the credential of the refreshing connection 'conn' if it expires later
+  /// than the current one. 'lock_' must be held.
+  static void OfferCredentialLocked(
+      VendedConnection* conn, const CredentialEntryPtr& cred);
+
   /// Disconnects the vended connections 'conns' that were dropped from the cache, after
   /// closing the file handles the DiskIoMgr's file handle cache holds for them. Does
   /// JNI calls, so it must be called without 'lock_' held.
@@ -167,6 +196,8 @@ class HdfsFsCache {
   std::set<std::string> in_flight_;
   /// Metadata of the vended-credential connections in 'fs_map_', by cache key.
   std::map<std::string, VendedConnection> vended_conns_;
+  /// Cache keys of the refreshing connections in 'vended_conns_', by connection id.
+  std::map<std::string, std::string> refreshing_conns_;
 
   HdfsFsCache() { }
   HdfsFsCache(const HdfsFsCache&) = delete;

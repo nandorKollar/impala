@@ -25,6 +25,7 @@
 #include <gutil/strings/substitute.h>
 
 #include "common/logging.h"
+#include "runtime/descriptors.h"
 #include "runtime/exec-env.h"
 #include "runtime/io/disk-io-mgr.h"
 #include "runtime/query-credentials.h"
@@ -37,6 +38,8 @@
 #include "util/hdfs-util.h"
 #include "util/test-info.h"
 #include "util/time.h"
+
+#include "gen-cpp/CatalogObjects_types.h"
 
 #include "common/names.h"
 
@@ -89,17 +92,24 @@ bool UseRefreshingProvider(const CredentialEntry& cred) {
   return it != cred.config.end() && it->second == S3A_TEMPORARY_CREDENTIALS_PROVIDER;
 }
 
+// The cache key suffix for a connection that refreshes its credential: the table and the
+// prefix, without the key material or a query, so that every query that reads the prefix
+// shares the connection whichever credential it was planned with (see the class comment).
+string RefreshingCredentialKey(const CredentialEntry& cred) {
+  return "refreshing" + string(1, '\0') + cred.table_db + '.' + cred.table_name + '\0'
+      + cred.prefix;
+}
+
 // Returns the config of 'cred' with S3A's provider replaced by
 // VendedS3CredentialsProvider, plus what that provider needs to refresh the credential
-// through the coordinator of 'query_id'. The provider is created once per connection,
-// serves the vended key material and replaces it shortly before it expires, so a
-// connection outlives its first credential.
+// through FetchVendedCredentials() with 'connection_id'. The provider is created once per
+// connection, serves the vended key material and replaces it shortly before it expires,
+// so a connection outlives its first credential.
 map<string, string> AddRefreshingProvider(
-    const CredentialEntry& cred, const TUniqueId& query_id) {
+    const CredentialEntry& cred, const string& connection_id) {
   map<string, string> props = cred.config;
   props[S3A_CREDENTIALS_PROVIDER_KEY] = VENDED_CREDENTIALS_PROVIDER;
-  props[VENDED_CONF_PREFIX + "query-id-hi"] = std::to_string(query_id.hi);
-  props[VENDED_CONF_PREFIX + "query-id-lo"] = std::to_string(query_id.lo);
+  props[VENDED_CONF_PREFIX + "connection-id"] = connection_id;
   props[VENDED_CONF_PREFIX + "table-db"] = cred.table_db;
   props[VENDED_CONF_PREFIX + "table-name"] = cred.table_name;
   props[VENDED_CONF_PREFIX + "prefix"] = cred.prefix;
@@ -112,6 +122,14 @@ map<string, string> AddRefreshingProvider(
 constexpr int64_t IDLE_VENDED_CONN_TIMEOUT_MS = 60 * 60 * 1000;
 
 } // namespace
+
+TCredential CredentialEntryToThrift(const CredentialEntry& cred) {
+  TCredential result;
+  result.__set_prefix(cred.prefix);
+  result.__set_config(cred.config);
+  if (cred.expiry_ms != 0) result.__set_expires_at_ms(cred.expiry_ms);
+  return result;
+}
 
 string HdfsFsCache::BuildCacheKey(const string& namenode, const string& credential_key,
     const map<string, string>* options) {
@@ -165,18 +183,17 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
   string credential_key;
   CredentialEntryPtr entry;
   const map<string, string>* cred_props = nullptr;
-  // Set for a connection that refreshes its credential, see AddRefreshingProvider(). Its
-  // provider asks the query's coordinator, so the query id is part of the config, and
-  // thus of the key, and only this query uses the connection.
+  // Set for a connection that refreshes its credential, see AddRefreshingProvider(): it
+  // is shared by every query that reads its prefix (see the class comment).
   map<string, string> refreshing_props;
-  bool query_bound = false;
+  bool refreshing = false;
   if (qs != nullptr && !qs->query_credentials()->empty()) {
     entry = qs->query_credentials()->FindCredential(path, qs);
     if (entry != nullptr) {
-      query_bound = UseRefreshingProvider(*entry);
-      if (query_bound) refreshing_props = AddRefreshingProvider(*entry, qs->query_id());
-      cred_props = query_bound ? &refreshing_props : &entry->config;
-      credential_key = CredentialKey(entry->prefix, *cred_props);
+      refreshing = UseRefreshingProvider(*entry);
+      cred_props = &entry->config;
+      credential_key = refreshing ? RefreshingCredentialKey(*entry)
+                                  : CredentialKey(entry->prefix, entry->config);
     }
   }
   if (cred_props == nullptr) {
@@ -189,6 +206,14 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
   const string extended_key = credential_key.empty() && options == nullptr ?
       string() : BuildCacheKey(namenode, credential_key, options);
   const string& cache_key = extended_key.empty() ? namenode : extended_key;
+  // How the provider of a refreshing connection identifies it to
+  // FetchVendedCredentials(). The cache key itself holds NUL bytes.
+  const string connection_id = refreshing ? Substitute("$0",
+      HashUtil::FastHash64(cache_key.data(), cache_key.size(), 0)) : string();
+  if (refreshing) {
+    refreshing_props = AddRefreshingProvider(*entry, connection_id);
+    cred_props = &refreshing_props;
+  }
 
   // First, check the local cache to avoid taking the global lock.
   if (local_cache != nullptr) {
@@ -221,6 +246,9 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
       VendedConnection& conn = vended_conns_[cache_key];
       conn.last_used_ms = UnixMillis();
       conn.queries.insert(qs->query_id());
+      // A later query may bring a credential that expires later: the connection's
+      // provider gets it on its next refresh, without asking a coordinator.
+      if (refreshing) OfferCredentialLocked(&conn, entry);
     }
   }
 
@@ -244,7 +272,11 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
           VendedConnection& conn = vended_conns_[cache_key];
           conn.prefix = entry->prefix;
           conn.expiry_ms = entry->expiry_ms;
-          conn.query_bound = query_bound;
+          if (refreshing) {
+            conn.connection_id = connection_id;
+            conn.credential = entry;
+            refreshing_conns_[connection_id] = cache_key;
+          }
           conn.last_used_ms = UnixMillis();
           conn.queries.insert(qs->query_id());
           // The cache only grows here, so sweeping on insert bounds it.
@@ -306,8 +338,7 @@ void HdfsFsCache::EvictStaleVendedConnectionsLocked(vector<hdfsFS>* to_disconnec
     const bool expired =
         conn.expiry_ms != 0 && static_cast<int64_t>(conn.expiry_ms) <= now_ms;
     const bool idle = conn.last_used_ms + IDLE_VENDED_CONN_TIMEOUT_MS <= now_ms;
-    // A query-bound connection is of no use once its query released it.
-    if (!(expired || idle || conn.query_bound) || !conn.queries.empty()) {
+    if (!(expired || idle) || !conn.queries.empty()) {
       ++it;
       continue;
     }
@@ -316,14 +347,81 @@ void HdfsFsCache::EvictStaleVendedConnectionsLocked(vector<hdfsFS>* to_disconnec
     if (fs_it != fs_map_.end()) {
       // The connection is a private instance (see Connect()), so closing it cannot
       // affect any other connection, and no query holds it anymore.
-      VLOG(1) << "Dropping hdfsFS of "
-              << (conn.query_bound ? "released" : (expired ? "expired" : "idle"))
+      VLOG(1) << "Dropping hdfsFS of " << (expired ? "expired" : "idle")
               << " vended credential for prefix '" << conn.prefix << "'";
       to_disconnect->push_back(fs_it->second);
       fs_map_.erase(fs_it);
     }
+    if (!conn.connection_id.empty()) refreshing_conns_.erase(conn.connection_id);
     it = vended_conns_.erase(it);
   }
+}
+
+void HdfsFsCache::OfferCredentialLocked(
+    VendedConnection* conn, const CredentialEntryPtr& cred) {
+  if (cred == nullptr) return;
+  if (conn->credential != nullptr && cred->expiry_ms <= conn->credential->expiry_ms) {
+    return;
+  }
+  conn->credential = cred;
+  conn->expiry_ms = cred->expiry_ms;
+}
+
+Status HdfsFsCache::FetchVendedCredentials(const string& connection_id,
+    int64_t current_expiry_ms, vector<TCredential>* credentials) {
+  DCHECK(credentials != nullptr);
+  credentials->clear();
+  string cache_key;
+  CredentialEntryPtr newest;
+  vector<TUniqueId> queries;
+  {
+    lock_guard<mutex> l(lock_);
+    auto id_it = refreshing_conns_.find(connection_id);
+    if (id_it == refreshing_conns_.end()) {
+      return Status(Substitute("The connection $0 of a vended credential is closed.",
+          connection_id));
+    }
+    cache_key = id_it->second;
+    auto conn_it = vended_conns_.find(cache_key);
+    DCHECK(conn_it != vended_conns_.end());
+    if (conn_it == vended_conns_.end()) return Status("Unknown vended connection.");
+    newest = conn_it->second.credential;
+    queries.assign(conn_it->second.queries.begin(), conn_it->second.queries.end());
+  }
+  DCHECK(newest != nullptr);
+  // A query brought a credential that expires later than the provider's.
+  if (static_cast<int64_t>(newest->expiry_ms) > current_expiry_ms) {
+    credentials->push_back(CredentialEntryToThrift(*newest));
+    return Status::OK();
+  }
+  // Otherwise ask the coordinator of a query that reads the prefix. Any of them will do:
+  // each one references the table. A query that ended in the meantime is skipped.
+  Status status = Status(Substitute("No running query reads '$0' to refresh its "
+      "vended credential through.", newest->prefix));
+  for (const TUniqueId& query_id : queries) {
+    vector<TCredential> fetched;
+    status = QueryCredentials::FetchFromCoordinator(
+        query_id, newest->table_db, newest->table_name, &fetched);
+    if (!status.ok()) continue;
+    // Keep the newest credential for the connection's prefix for the next refresh.
+    CredentialEntryPtr best;
+    for (const TCredential& tcred : fetched) {
+      if (!QueryCredentials::PrefixCovers(tcred.prefix, newest->prefix)) continue;
+      if (best != nullptr && tcred.prefix.size() <= best->prefix.size()) continue;
+      auto e = std::make_shared<CredentialEntry>(CredentialEntryFromThrift(tcred));
+      e->table_db = newest->table_db;
+      e->table_name = newest->table_name;
+      best = std::move(e);
+    }
+    if (best != nullptr) {
+      lock_guard<mutex> l(lock_);
+      auto conn_it = vended_conns_.find(cache_key);
+      if (conn_it != vended_conns_.end()) OfferCredentialLocked(&conn_it->second, best);
+    }
+    *credentials = std::move(fetched);
+    return Status::OK();
+  }
+  return status;
 }
 
 Status HdfsFsCache::GetLocalConnection(hdfsFS* fs) {

@@ -36,7 +36,6 @@ import org.apache.impala.thrift.TCredential;
 import org.apache.impala.thrift.TErrorCode;
 import org.apache.impala.thrift.TFetchVendedCredentialsParams;
 import org.apache.impala.thrift.TFetchVendedCredentialsResult;
-import org.apache.impala.thrift.TUniqueId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,15 +57,19 @@ import software.amazon.awssdk.utils.cache.RefreshResult;
  * The backend (HdfsFsCache) sets this class as fs.s3a.aws.credentials.provider of a
  * connection built for an expiring vended credential, in place of
  * TemporaryAWSCredentialsProvider, and passes the vended key material in the usual
- * fs.s3a.* keys plus the keys under {@link #CONF_PREFIX}: the query and table the
- * credential was vended for, its storage prefix and its expiry. The provider starts with
- * that key material. Shortly before it expires (see {@link #refreshAtMs}) the provider
- * asks the backend for the table's current credentials, through
- * FeSupport.NativeFetchVendedCredentials(), which gets them from the query's coordinator,
- * which gets them from the table's catalog. The refresh runs in the background, so
- * requests keep using the old credential until the new one is there. When a refresh
- * fails the old credential is kept and the refresh retried, until the old credential
- * expires; from then on, requests fail with the cause.
+ * fs.s3a.* keys plus the keys under {@link #CONF_PREFIX}: the connection's id, the table
+ * the credential was vended for, its storage prefix and its expiry. The connection is
+ * shared by every query that reads the prefix. The provider starts with the key material
+ * it was built with. Shortly before it expires (see {@link #refreshAtMs}) the provider
+ * asks the backend for a credential that expires later, through
+ * FeSupport.NativeFetchVendedCredentials() (HdfsFsCache::FetchVendedCredentials()). The
+ * backend returns the newest one a query brought to the connection, without a network
+ * call, or else gets the table's credentials from the coordinator of a query that uses
+ * the connection, which gets them from the table's catalog.
+ *
+ * The refresh runs in the background, so requests keep using the old credential until
+ * the new one is there. When a refresh fails the old credential is kept and the refresh
+ * retried, until the old credential expires; from then on, requests fail with the cause.
  */
 public class VendedS3CredentialsProvider
     implements AwsCredentialsProvider, SdkAutoCloseable {
@@ -76,8 +79,7 @@ public class VendedS3CredentialsProvider
   // The config keys set by the backend (see AddRefreshingProvider() in
   // hdfs-fs-cache.cc); keep them in sync with it.
   public static final String CONF_PREFIX = "impala.vended-credentials.";
-  public static final String QUERY_ID_HI = CONF_PREFIX + "query-id-hi";
-  public static final String QUERY_ID_LO = CONF_PREFIX + "query-id-lo";
+  public static final String CONNECTION_ID = CONF_PREFIX + "connection-id";
   public static final String TABLE_DB = CONF_PREFIX + "table-db";
   public static final String TABLE_NAME = CONF_PREFIX + "table-name";
   public static final String PREFIX = CONF_PREFIX + "prefix";
@@ -118,7 +120,8 @@ public class VendedS3CredentialsProvider
     }
   }
 
-  private final TFetchVendedCredentialsParams params_;
+  private final String connectionId_;
+  private final String table_;
   private final String prefix_;
   private final Fetcher fetcher_;
   private final LongSupplier clock_;
@@ -135,9 +138,8 @@ public class VendedS3CredentialsProvider
   @VisibleForTesting
   VendedS3CredentialsProvider(Configuration conf, Fetcher fetcher, LongSupplier clock,
       boolean background) {
-    params_ = new TFetchVendedCredentialsParams(
-        new TUniqueId(requiredLong(conf, QUERY_ID_HI), requiredLong(conf, QUERY_ID_LO)),
-        required(conf, TABLE_DB), required(conf, TABLE_NAME));
+    connectionId_ = required(conf, CONNECTION_ID);
+    table_ = required(conf, TABLE_DB) + "." + required(conf, TABLE_NAME);
     prefix_ = required(conf, PREFIX);
     fetcher_ = fetcher;
     clock_ = clock;
@@ -167,8 +169,7 @@ public class VendedS3CredentialsProvider
 
   @Override
   public String toString() {
-    return "VendedS3CredentialsProvider(table=" + params_.getTable_db() + "."
-        + params_.getTable_name() + ", prefix=" + prefix_ + ")";
+    return "VendedS3CredentialsProvider(table=" + table_ + ", prefix=" + prefix_ + ")";
   }
 
   /** When 'c' is due for a refresh (epoch ms). */
@@ -191,15 +192,16 @@ public class VendedS3CredentialsProvider
     if (nowMs < refreshAtMs(cur)) return result(cur, nowMs);
     String failure;
     try {
-      Current fresh = pickCredential(fetcher_.fetch(params_), nowMs);
+      Current fresh = pickCredential(fetcher_.fetch(
+          new TFetchVendedCredentialsParams(connectionId_, cur.expiresAtMs)), nowMs);
       if (fresh != null && fresh.expiresAtMs > cur.expiresAtMs) {
         LOG.info("Refreshed the vended credential of {}, expires at {}.", this,
             Instant.ofEpochMilli(fresh.expiresAtMs));
         current_ = fresh;
         return result(fresh, nowMs);
       }
-      failure = fresh == null ? "the coordinator returned no credential for the prefix"
-                              : "the coordinator returned no newer credential";
+      failure = fresh == null ? "the refresh returned no credential for the prefix"
+                              : "the refresh returned no newer credential";
     } catch (IOException | RuntimeException e) {
       failure = e.getMessage();
     }

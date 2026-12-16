@@ -58,8 +58,7 @@ public class VendedS3CredentialsProviderTest {
 
   private static Configuration conf(long expiresAtMs) {
     Configuration conf = new Configuration(false);
-    conf.set(VendedS3CredentialsProvider.QUERY_ID_HI, "12");
-    conf.set(VendedS3CredentialsProvider.QUERY_ID_LO, "-34");
+    conf.set(VendedS3CredentialsProvider.CONNECTION_ID, "1234");
     conf.set(VendedS3CredentialsProvider.TABLE_DB, "db");
     conf.set(VendedS3CredentialsProvider.TABLE_NAME, "tbl");
     conf.set(VendedS3CredentialsProvider.PREFIX, PREFIX);
@@ -146,11 +145,10 @@ public class VendedS3CredentialsProviderTest {
     assertEquals("tok2", token(r));
     assertEquals(Instant.ofEpochMilli(expiry), r.staleTime());
     assertEquals(1, fetches_.size());
+    // The backend is asked for a credential that expires after the current one.
     TFetchVendedCredentialsParams params = fetches_.get(0);
-    assertEquals(12, params.getQuery_id().getHi());
-    assertEquals(-34, params.getQuery_id().getLo());
-    assertEquals("db", params.getTable_db());
-    assertEquals("tbl", params.getTable_name());
+    assertEquals("1234", params.getConnection_id());
+    assertEquals(START_MS + HOUR_MS, params.getCurrent_expires_at_ms());
     // The new credential is current from now on.
     assertEquals("tok2", token(p.refresh()));
     assertEquals(1, fetches_.size());

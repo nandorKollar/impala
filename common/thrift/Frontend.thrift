@@ -1230,19 +1230,20 @@ struct TFetchCredentialsResponse {
 }
 
 // Arguments of FeSupport.NativeFetchVendedCredentials(): the S3A credentials provider
-// of a connection built for a vended credential asks the backend for the table's
-// current credentials, which it gets from the query's coordinator.
+// of a connection built for a vended credential asks the backend for a credential that
+// expires later than its current one. The backend has the newest one a query brought,
+// or gets the table's credentials from the coordinator of a query that uses the
+// connection (see HdfsFsCache::FetchVendedCredentials()).
 struct TFetchVendedCredentialsParams {
-  // The query the connection was built for.
-  1: required Types.TUniqueId query_id
-  // Database/namespace and name of the Iceberg table that owns the credential.
-  2: required string table_db
-  3: required string table_name
+  // The connection, as HdfsFsCache identifies it to the provider.
+  1: required string connection_id
+  // Expiry of the provider's current credential (epoch ms).
+  2: required i64 current_expires_at_ms
 }
 
 struct TFetchVendedCredentialsResult {
   1: required Status.TStatus status
-  // All current credentials of the table. Empty when the coordinator could not refresh
-  // them, e.g. because the catalog vended no refresh endpoint.
+  // A newer credential for the connection's prefix, or all current credentials of the
+  // table as the coordinator returned them.
   2: optional list<CatalogObjects.TCredential> credentials
 }

@@ -95,6 +95,10 @@ Status QueryCredentials::RegisterTableCredentials(const HdfsTableDescriptor& tab
   return Status::OK();
 }
 
+bool QueryCredentials::PrefixCovers(const string& prefix, const string& path) {
+  return PrefixCoversPath(prefix, path);
+}
+
 CredentialEntryPtr QueryCredentials::FindBestMatchLocked(const string& path) {
   CredentialEntryPtr best;
   size_t best_len = 0;

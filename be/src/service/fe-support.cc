@@ -453,8 +453,8 @@ Java_org_apache_impala_service_FeSupport_NativeCacheJar(
 
 // Called by the S3A credentials provider of a connection built for a vended credential
 // (VendedS3CredentialsProvider) when the credential is due for a refresh. Takes a
-// TFetchVendedCredentialsParams and returns a TFetchVendedCredentialsResult. Blocks for
-// the round trip to the query's coordinator.
+// TFetchVendedCredentialsParams and returns a TFetchVendedCredentialsResult. May block
+// for a round trip to a coordinator, see HdfsFsCache::FetchVendedCredentials().
 extern "C"
 JNIEXPORT jbyteArray JNICALL
 Java_org_apache_impala_service_FeSupport_NativeFetchVendedCredentials(
@@ -465,8 +465,10 @@ Java_org_apache_impala_service_FeSupport_NativeFetchVendedCredentials(
 
   TFetchVendedCredentialsResult result;
   vector<TCredential> credentials;
-  Status status = QueryCredentials::FetchFromCoordinator(
-      params.query_id, params.table_db, params.table_name, &credentials);
+  Status status = HdfsFsCache::instance() == nullptr ?
+      Status("Vended credentials can only be refreshed by an impalad.") :
+      HdfsFsCache::instance()->FetchVendedCredentials(
+          params.connection_id, params.current_expires_at_ms, &credentials);
   StatusToThrift(status, &result.status);
   if (status.ok()) result.__set_credentials(credentials);
 

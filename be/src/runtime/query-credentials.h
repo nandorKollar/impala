@@ -119,6 +119,10 @@ class QueryCredentials {
       const std::string& table_db, const std::string& table_name,
       std::vector<TCredential>* credentials) WARN_UNUSED_RESULT;
 
+  /// True when 'prefix' covers 'path': 'path' starts with 'prefix' and the match ends on
+  /// a path-component boundary.
+  static bool PrefixCovers(const std::string& prefix, const std::string& path);
+
   /// True when no credential has been registered. Lock-free fast path for the
   /// connection cache.
   bool empty() const { return num_entries_.load(std::memory_order_acquire) == 0; }
