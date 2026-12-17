@@ -296,7 +296,7 @@ TEST(HdfsFsCacheTest, RefreshingVendedConnections) {
     CredentialEntry cred = MakeCredential(tbl, secret, expiry_ms);
     cred.config["fs.s3a.session.token"] = "token-" + secret;
     cred.config["fs.s3a.aws.credentials.provider"] =
-        "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
+        "org.apache.impala.catalog.iceberg.aws.VendedS3CredentialsProvider";
     cred.config["impala.vended-credentials.catalog"] = catalog;
     cred.config["impala.vended-credentials.refreshable"] = "true";
     return cred;

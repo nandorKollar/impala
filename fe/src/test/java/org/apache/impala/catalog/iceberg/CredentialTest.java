@@ -25,6 +25,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.apache.impala.catalog.iceberg.aws.VendedS3CredentialsProvider;
 import org.apache.impala.common.Credential;
 import org.junit.Test;
 

@@ -73,7 +73,7 @@ import org.apache.impala.analysis.TimeTravelSpec;
 import org.apache.impala.analysis.TimeTravelSpec.Kind;
 import org.apache.impala.catalog.CatalogObject.ThriftObjectType;
 import org.apache.impala.catalog.iceberg.GroupedContentFiles;
-import org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider;
+import org.apache.impala.catalog.iceberg.aws.VendedS3CredentialsProvider;
 import org.apache.impala.common.AnalysisException;
 import org.apache.impala.common.Credential;
 import org.apache.impala.common.FileSystemUtil;

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.impala.catalog.iceberg;
+package org.apache.impala.catalog.iceberg.aws;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;

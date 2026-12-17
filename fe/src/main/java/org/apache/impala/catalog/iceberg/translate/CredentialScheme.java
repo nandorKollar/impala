@@ -55,7 +55,7 @@ public class CredentialScheme {
   // it is not selected for plain (non-session) access/secret keys, which S3A's default
   // providers serve.
   private static final String VENDED_S3_CREDENTIALS_PROVIDER =
-      "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
+      "org.apache.impala.catalog.iceberg.aws.VendedS3CredentialsProvider";
 
   private static final CredentialScheme S3_SCHEME = new CredentialScheme(
       new ConfigTranslator(List.of(

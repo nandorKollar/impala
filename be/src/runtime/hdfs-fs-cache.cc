@@ -78,7 +78,7 @@ string CredentialKey(const string& prefix, const map<string, string>& props) {
 // serves them as they are, unless its config has the keys AddRefreshKeys() adds.
 const string S3A_CREDENTIALS_PROVIDER_KEY = "fs.s3a.aws.credentials.provider";
 const string VENDED_CREDENTIALS_PROVIDER =
-    "org.apache.impala.catalog.iceberg.VendedS3CredentialsProvider";
+    "org.apache.impala.catalog.iceberg.aws.VendedS3CredentialsProvider";
 // Config keys of VendedS3CredentialsProvider; keep them in sync with it.
 const string VENDED_CONF_PREFIX = "impala.vended-credentials.";
 
