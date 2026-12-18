@@ -46,6 +46,7 @@ class ControlServiceProxy;
 class MemTracker;
 class MetricGroup;
 class QueryExecMgr;
+class TCredentialRefreshEndpoint;
 class TRuntimeProfileTree;
 
 /// One queued FetchCredentials RPC. 'query_handle' keeps the query registered until the
@@ -55,6 +56,9 @@ struct FetchCredentialsWork {
   FetchCredentialsResponsePB* response = nullptr;
   kudu::rpc::RpcContext* rpc_context = nullptr;
   QueryHandle query_handle;
+  /// The table's refresh endpoint in the query's exec request, which 'query_handle' keeps
+  /// alive.
+  const TCredentialRefreshEndpoint* refresh_endpoint = nullptr;
 };
 
 /// This singleton class implements service for managing execution of queries in Impala.

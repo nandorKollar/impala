@@ -295,10 +295,11 @@ void ControlService::KillQuery(const KillQueryRequestPB* request,
 
 void ControlService::FetchCredentials(const FetchCredentialsRequestPB* request,
     FetchCredentialsResponsePB* response, RpcContext* rpc_context) {
-  // Validate that the caller is a participant of a live query on this coordinator and
-  // that the query actually reads the table, so that a node cannot use the coordinator
-  // as a credential oracle for arbitrary tables. 'query_handle' pins the query in the
-  // registry for as long as the (potentially slow) catalog round trip is in flight.
+  // Validate that the request is for a live query on this coordinator that references
+  // the table, and that the table's catalog vended a refresh endpoint with it, so that a
+  // node cannot use the coordinator as a credential oracle for arbitrary tables.
+  // 'query_handle' keeps the query's exec request, and with it the endpoint, alive while
+  // the request waits for the pool and the (potentially slow) catalog round trip.
   const TUniqueId query_id = ProtoToQueryId(request->query_id());
   VLOG(2) << "FetchCredentials(): " << request->table_db() << "." << request->table_name()
           << " (query_id=" << PrintId(query_id) << ") from "
@@ -314,17 +315,27 @@ void ControlService::FetchCredentials(const FetchCredentialsRequestPB* request,
     RespondAndReleaseRpc(Status::Expected(err), response, rpc_context);
     return;
   }
-  bool references_table = false;
-  for (const TTableName& t : query_handle->tables()) {
-    if (t.db_name == request->table_db() && t.table_name == request->table_name()) {
-      references_table = true;
+  // The endpoint the table's catalog vended when the query was planned. It comes from
+  // the query's exec request on this coordinator, never from the backend: the frontend
+  // calls it with the catalog's credentials. The frontend adds the endpoint of every
+  // table the query references, under the table's lowercase name, which is also the
+  // name the backend sends; the names in TExecRequest.tables keep the spelling of the
+  // query's text instead.
+  const TCredentialRefreshEndpoint* refresh_endpoint = nullptr;
+  for (const TCredentialRefreshEndpoint& endpoint :
+       query_handle->exec_request().credential_refresh_endpoints) {
+    if (endpoint.table_db == request->table_db()
+        && endpoint.table_name == request->table_name()) {
+      refresh_endpoint = &endpoint;
       break;
     }
   }
-  if (!references_table) {
-    const string& err = Substitute("FetchCredentials(): query $0 does not reference "
-        "table $1.$2 remote host=$3", PrintId(query_id), request->table_db(),
-        request->table_name(), rpc_context->remote_address().ToString());
+  if (refresh_endpoint == nullptr) {
+    const string& err = Substitute("FetchCredentials(): query $0 has no credential "
+        "refresh endpoint for table $1.$2: it does not reference the table, or the "
+        "table's catalog vended none. remote host=$3", PrintId(query_id),
+        request->table_db(), request->table_name(),
+        rpc_context->remote_address().ToString());
     LOG(WARNING) << err;
     RespondAndReleaseRpc(Status::Expected(err), response, rpc_context);
     return;
@@ -334,6 +345,7 @@ void ControlService::FetchCredentials(const FetchCredentialsRequestPB* request,
   work.response = response;
   work.rpc_context = rpc_context;
   work.query_handle = query_handle;
+  work.refresh_endpoint = refresh_endpoint;
   // Never block the service thread: when the pool's queue is full (the catalog is slow),
   // reject the request rather than stalling ReportExecStatus() and
   // CancelQueryFInstances() behind a stuck catalog. The backend's credentials provider
@@ -353,21 +365,10 @@ void ControlService::DoFetchCredentials(int thread_id, const FetchCredentialsWor
 
   Frontend* frontend = ExecEnv::GetInstance()->frontend();
   DCHECK(frontend != nullptr);
-  // The endpoint the table's catalog vended when the query was planned. It comes from
-  // the query's exec request on this coordinator, never from the backend: the frontend
-  // calls it with the catalog's credentials.
-  const TCredentialRefreshEndpoint* refresh_endpoint = nullptr;
-  for (const TCredentialRefreshEndpoint& endpoint :
-       work.query_handle->exec_request().credential_refresh_endpoints) {
-    if (endpoint.table_db == request->table_db()
-        && endpoint.table_name == request->table_name()) {
-      refresh_endpoint = &endpoint;
-      break;
-    }
-  }
+  DCHECK(work.refresh_endpoint != nullptr);
   TFetchCredentialsResponse fe_response;
   Status status = frontend->FetchCredentials(request->table_db(), request->table_name(),
-      refresh_endpoint, &fe_response);
+      work.refresh_endpoint, &fe_response);
   if (!status.ok()) {
     RespondAndReleaseRpc(status, response, rpc_context);
     return;
