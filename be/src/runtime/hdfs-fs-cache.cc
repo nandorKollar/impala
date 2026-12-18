@@ -65,13 +65,15 @@ string PropsIdentity(const map<string, string>* props) {
   return id;
 }
 
-// The cache key suffix for a connection built for 'prefix' with 'props': the prefix plus
-// a digest of the props, so that a rotated credential for the same prefix maps to a new
-// connection while no secret is embedded in the key.
-string CredentialKey(const string& prefix, const map<string, string>& props) {
-  const string material = PropsIdentity(&props);
+// The cache key suffix for a connection built with 'cred': its prefix plus a digest of
+// its key material, so that a rotated credential for the same prefix maps to a new
+// connection while no secret is embedded in the key. Not used for a connection that
+// refreshes its credential: that one can switch to a newer credential, so it is keyed
+// without the key material and shared, see RefreshingCredentialKey().
+string CredentialKey(const CredentialEntry& cred) {
+  const string material = PropsIdentity(&cred.config);
   const uint64_t digest = HashUtil::FastHash64(material.data(), material.size(), 0);
-  return prefix + '\0' + std::to_string(digest);
+  return cred.prefix + '\0' + std::to_string(digest);
 }
 
 // The S3A credentials provider the frontend sets for vended S3 session credentials. It
@@ -197,8 +199,8 @@ Status HdfsFsCache::GetConnection(const string& path, hdfsFS* fs,
     if (entry != nullptr) {
       refreshing = UseRefreshingProvider(*entry);
       cred_props = &entry->config;
-      credential_key = refreshing ? RefreshingCredentialKey(*entry)
-                                  : CredentialKey(entry->prefix, entry->config);
+      credential_key =
+          refreshing ? RefreshingCredentialKey(*entry) : CredentialKey(*entry);
     }
   }
   if (cred_props == nullptr) {
